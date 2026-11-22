@@ -6112,6 +6112,31 @@ class CAR_EXPORTER_OT_estimate_brake_force(Operator):
         return {"FINISHED"}
 
 
+def calculate_peak_power_hp(settings):
+    """Peak power of the exported torque curve, as the game's car menu calculates it."""
+    boost = settings.turbo_boost if settings.turbo_enabled else 1.0
+    peak_kw = max(
+        torque * int(rpm) / 9549.297 for rpm, torque in sample_torque_curve(settings).items()
+    )
+    return peak_kw * settings.torque_factor * boost * 1.341022
+
+
+class CAR_EXPORTER_OT_calculate_power(Operator):
+    bl_idname = "car_exporter.calculate_power"
+    bl_label = "Calculate Power"
+    bl_description = (
+        "Set power to the peak of the torque curve, with torque factor and turbo boost, "
+        "as the game's car menu shows it"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = scene_settings(context)
+        settings.hp = max(round(calculate_peak_power_hp(settings), 1), 1.0)
+        self.report({"INFO"}, f"Power set to {settings.hp:.1f} hp")
+        return {"FINISHED"}
+
+
 class CAR_EXPORTER_OT_add_armature_joint(Operator):
     bl_idname = "car_exporter.add_armature_joint"
     bl_label = "Add Joint"
@@ -8483,9 +8508,9 @@ class CAR_EXPORTER_PT_car_export(Panel):
 
         box = layout.box()
         box.label(text="Engine")
+        draw_split_prop(box, settings, "drive")
+        draw_refresh_prop(box, settings, "hp", "car_exporter.calculate_power")
         for prop in (
-            "drive",
-            "hp",
             "idle_rpm",
             "redline_rpm",
             "rev_limit",
@@ -8630,6 +8655,7 @@ classes = (
     CAR_EXPORTER_UL_presets,
     CAR_EXPORTER_OT_validate_car,
     CAR_EXPORTER_OT_estimate_brake_force,
+    CAR_EXPORTER_OT_calculate_power,
     CAR_EXPORTER_OT_add_armature_joint,
     CAR_EXPORTER_OT_remove_armature_joint,
     CAR_EXPORTER_OT_generate_shadow_mesh,
