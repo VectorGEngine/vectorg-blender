@@ -106,6 +106,14 @@ Key each needle from zero (first frame) to maximum (last frame) and push the act
 track. Pick the actions in **Dashboard > RPM Needle / Speed Needle**. The game takes the maximums
 from Max RPM and the top-gear speed.
 
+## 9b. Windshield
+
+Copy the glass material, rename the copy (for example `<car>_Windshield`) and assign it to the
+windshield meshes only, every LOD. Pick it in **Animations > Windshield**, press
+**Build Wipe Map**, turn on **Show** and check that the blades' fans cover the glass with no
+gaps. Build the map again after any change to the wiper action or the windshield; the export
+writes the saved map.
+
 ## 10. LODs and shadows
 
 - Name meshes `<part>_LOD<n>` under the node that moves the part. Each level shows only its own

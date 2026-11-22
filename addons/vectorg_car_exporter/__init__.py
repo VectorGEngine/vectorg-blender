@@ -8,6 +8,8 @@ bl_info = {
     "category": "Import-Export",
 }
 
+import base64
+import hashlib
 import json
 import math
 import os
@@ -1149,6 +1151,353 @@ def import_animation_configs(settings, animations):
         config = animations.get(key)
         name = config.get("animation") if isinstance(config, dict) else None
         setattr(settings, prop, bpy.data.actions.get(name) if isinstance(name, str) else None)
+    wipers = animations.get("wipers")
+    windshield = wipers.get("windshield") if isinstance(wipers, dict) else None
+    set_material_pointer(settings, "windshield_material",
+                         windshield.get("material") if isinstance(windshield, dict) else None)
+    # The imported map was built from this model: keep it, matched to the scene as it is now.
+    settings.windshield_wipe_map = json.dumps(windshield) if isinstance(windshield, dict) else ""
+    settings.windshield_wipe_map_built = "imported" if isinstance(windshield, dict) else ""
+    settings.windshield_wipe_map_fingerprint = wipe_map_fingerprint(settings) if isinstance(windshield, dict) else ""
+
+
+# Wipe map columns across the windshield frame; the rows follow its height in square cells.
+WIPE_MAP_COLUMNS = 64
+# The most wipe moments a cell keeps: two blades, each out and back.
+WIPE_MAP_MOMENTS = 4
+# Samples of the wiper cycle for each frame of the action.
+WIPE_SUBFRAMES = 4
+# Windshield faces turned more than this from the frame normal, as a share of the area, give a warning.
+WINDSHIELD_TURNED_ANGLE = math.radians(40.0)
+WINDSHIELD_TURNED_SHARE = 0.1
+
+
+def finest_level_meshes(objects):
+    """The meshes of `objects` that show at the finest level: LOD0 meshes and meshes without a LOD suffix."""
+    return [obj for obj in objects if obj.type == "MESH"
+            and (lod_name_level(obj.name) is None or lod_name_level(obj.name)[1] == 0)]
+
+
+def windshield_meshes(settings):
+    """The exported finest-level meshes under Car Root with the windshield material."""
+    material = settings.windshield_material
+    root = settings.car_root_object
+    if not material or not root:
+        return []
+    exported = set(car_export_objects(settings))
+    return [obj for obj in finest_level_meshes(hierarchy_objects(root))
+            if obj in exported and any(slot.material == material for slot in obj.material_slots)]
+
+
+def wiper_blade_meshes(settings):
+    """The finest-level meshes the wipers action moves: under the objects it animates, or bent by an armature
+    it animates."""
+    moved = set(animated_objects(settings, [settings.wipers_action])) if settings.wipers_action else set()
+    if not moved:
+        return []
+    blades = []
+    for obj in finest_level_meshes(hierarchy_objects(settings.car_root_object)):
+        under = any(is_object_in_tree(parent, obj) for parent in moved)
+        bent = any(modifier.type == "ARMATURE" and modifier.object in moved for modifier in obj.modifiers)
+        if under or bent:
+            blades.append(obj)
+    return blades
+
+
+def evaluated_triangles(obj, depsgraph, to_root):
+    """`obj`'s evaluated triangles in the car root frame, as an (n, 3, 3) array, with their face materials."""
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        matrix = to_root @ evaluated.matrix_world
+        points = np.array([tuple(matrix @ vertex.co) for vertex in mesh.vertices], dtype=np.float64).reshape(-1, 3)
+        indices = np.array([tuple(triangle.vertices) for triangle in mesh.loop_triangles], dtype=np.int64).reshape(-1, 3)
+        # The evaluated object's slots hold evaluated copies of the materials; compare their originals.
+        slots = [slot.material.original if slot.material else None for slot in evaluated.material_slots]
+        materials = [slots[triangle.material_index] if triangle.material_index < len(slots) else None
+                     for triangle in mesh.loop_triangles]
+        return points[indices] if len(indices) else np.zeros((0, 3, 3)), materials
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def windshield_frame(settings, depsgraph):
+    """The flat rectangle on the windshield in the car root frame (Blender axes): its corner, its across and up
+    axes (unit), its normal, its width and height in metres, and the area share of windshield faces turned away
+    from it. None without windshield faces."""
+    root = settings.car_root_object
+    to_root = root.matrix_world.inverted()
+    triangles = []
+    for obj in windshield_meshes(settings):
+        found, materials = evaluated_triangles(obj, depsgraph, to_root)
+        keep = [index for index, material in enumerate(materials) if material == settings.windshield_material]
+        if keep:
+            triangles.append(found[keep])
+    if not triangles:
+        return None
+    triangles = np.concatenate(triangles)
+    crosses = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    areas = np.linalg.norm(crosses, axis=1)
+    if areas.sum() <= 1e-9:
+        return None
+    # Each face counts with its area and its side toward the outside of the car: forward (-Y) and up (+Z).
+    outward = np.array([0.0, -1.0, 1.0])
+    signs = np.where(crosses @ outward < 0, -1.0, 1.0)
+    normal = Vector((crosses * signs[:, None]).sum(axis=0)).normalized()
+    across = Vector((1.0, 0.0, 0.0))
+    across = (across - normal * across.dot(normal)).normalized()
+    up = normal.cross(across).normalized()
+    if up.z < 0:
+        up = -up
+    unit_normals = crosses / np.maximum(areas, 1e-12)[:, None] * signs[:, None]
+    turned = areas[unit_normals @ np.array(normal) < math.cos(WINDSHIELD_TURNED_ANGLE)].sum() / areas.sum()
+    points = triangles.reshape(-1, 3)
+    u = points @ np.array(across)
+    v = points @ np.array(up)
+    w = points @ np.array(normal)
+    corner = across * float(u.min()) + up * float(v.min()) + normal * float(w.mean())
+    return {
+        "corner": corner, "across": across, "up": up, "normal": normal,
+        "width": float(u.max() - u.min()), "height": float(v.max() - v.min()), "turned": float(turned),
+    }
+
+
+def triangle_cells(triangles, columns, rows):
+    """Bool (rows, columns) map of the unit cells that 2D `triangles` ((n, 3, 2) in cell units) overlap."""
+    covered = np.zeros((rows, columns), dtype=bool)
+    if not len(triangles):
+        return covered
+    low = np.clip(np.floor(triangles.min(axis=1)).astype(np.int64), 0, [columns - 1, rows - 1])
+    high = np.clip(np.floor(triangles.max(axis=1)).astype(np.int64), 0, [columns - 1, rows - 1])
+    inside = (triangles.max(axis=1) >= 0).all(axis=1) & (triangles.min(axis=1)[:, 0] < columns) \
+        & (triangles.min(axis=1)[:, 1] < rows)
+    edges = np.roll(triangles, -1, axis=1) - triangles
+    for index in np.nonzero(inside)[0]:
+        xs = np.arange(low[index, 0], high[index, 0] + 1)
+        ys = np.arange(low[index, 1], high[index, 1] + 1)
+        cx, cy = np.meshgrid(xs + 0.5, ys + 0.5)
+        hit = np.ones(cx.shape, dtype=bool)
+        corners = triangles[index]
+        # Separating axes: the cell's own axes are the bounding box; each edge normal is tested here. A cell is
+        # clear of an edge when all four of its corners are on the far side of it from the third corner.
+        for edge in range(3):
+            ex, ey = edges[index, edge]
+            nx, ny = -ey, ex
+            origin = corners[edge]
+            third = corners[(edge + 2) % 3]
+            side = np.sign(nx * (third[0] - origin[0]) + ny * (third[1] - origin[1]))
+            if side == 0:
+                continue
+            reach = 0.5 * (abs(nx) + abs(ny))
+            distance = side * (nx * (cx - origin[0]) + ny * (cy - origin[1]))
+            hit &= distance >= -reach
+        covered[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1] |= hit
+    return covered
+
+
+def wipe_moments(series):
+    """The cycle positions, from 0 to under 1, at which the blade leaves a cell: the end of each covered run of the
+    cyclic per-frame `series`, with the last frame's pose the same as the first."""
+    count = len(series)
+    if not series.any():
+        return []
+    if series.all():
+        return [0.0]
+    moments = []
+    for index in range(count):
+        if series[index] and not series[(index + 1) % count]:
+            moments.append(((index + 1) % count) / count)
+    while len(moments) > WIPE_MAP_MOMENTS:
+        # Two moments close together act almost alike: keep the later of the closest pair.
+        ordered = sorted(moments)
+        gaps = [(ordered[(i + 1) % len(ordered)] - ordered[i]) % 1.0 for i in range(len(ordered))]
+        closest = int(np.argmin(gaps))
+        ordered.pop(closest)
+        moments = ordered
+    return sorted(moments)
+
+
+def build_windshield_config(settings):
+    """The wipers' windshield: its material, its frame in the game's car root frame, and the wipe map: for each
+    cell of the frame, the moments of the wiper cycle at which a blade leaves it. None without a windshield."""
+    if not settings.windshield_material:
+        return None
+    if not settings.wipers_action:
+        raise ValueError("Windshield needs the Wipers action")
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    frame = windshield_frame(settings, depsgraph)
+    if frame is None:
+        raise ValueError(f"Windshield material {settings.windshield_material.name} must be on an exported mesh")
+    if frame["width"] <= 1e-3 or frame["height"] <= 1e-3:
+        raise ValueError("Windshield faces must span an area")
+    blades = wiper_blade_meshes(settings)
+    if not blades:
+        raise ValueError("Wipers action must move a mesh")
+    cell = frame["width"] / WIPE_MAP_COLUMNS
+    columns = WIPE_MAP_COLUMNS
+    rows = max(1, math.ceil(frame["height"] / cell))
+    start, end = (int(round(value)) for value in settings.wipers_action.frame_range)
+    # A blade moves more than a cell between frames, so the cycle is sampled between them too.
+    frames = [(number, step / WIPE_SUBFRAMES) for number in range(start, end) for step in range(WIPE_SUBFRAMES)]
+    to_root = settings.car_root_object.matrix_world.inverted()
+    axes = np.array([tuple(frame["across"]), tuple(frame["up"])]).T
+    corner = np.array(tuple(frame["corner"]))
+    # Each mesh's cover per frame, and whether its triangles move: the action can hold other parts still, as the roof.
+    covers = {blade: np.zeros((len(frames), rows, columns), dtype=bool) for blade in blades}
+    first = {}
+    moving = set()
+    saved_frame, saved_subframe = scene.frame_current, scene.frame_subframe
+    try:
+        for index, (number, subframe) in enumerate(frames):
+            scene.frame_set(number, subframe=subframe)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            for blade in blades:
+                triangles, _materials = evaluated_triangles(blade, depsgraph, to_root)
+                if blade not in first:
+                    first[blade] = triangles
+                elif triangles.shape != first[blade].shape or np.abs(triangles - first[blade]).max(initial=0.0) > 1e-5:
+                    moving.add(blade)
+                flat = ((triangles - corner) @ axes) / cell
+                covers[blade][index] = triangle_cells(flat, columns, rows)
+    finally:
+        scene.frame_set(saved_frame, subframe=saved_subframe)
+    if not moving:
+        raise ValueError("Wipers action must move a mesh")
+    coverage = np.zeros((len(frames), rows, columns), dtype=bool)
+    for blade in moving:
+        coverage |= covers[blade]
+    if not coverage.any():
+        raise ValueError("Wipers never cross the windshield")
+    wipes = np.zeros((rows, columns, WIPE_MAP_MOMENTS), dtype=np.uint8)
+    for y in range(rows):
+        for x in range(columns):
+            for slot, moment in enumerate(wipe_moments(coverage[:, y, x])):
+                # 0 is no moment; 1 to 255 are the cycle position.
+                wipes[y, x, slot] = 1 + min(254, int(moment * 255))
+    return {
+        "material": settings.windshield_material.name,
+        "origin": blender_position_to_game(frame["corner"]),
+        "across": blender_position_to_game(frame["across"]),
+        "up": blender_position_to_game(frame["up"]),
+        "width": frame["width"],
+        "height": frame["height"],
+        "columns": columns,
+        "rows": rows,
+        "wipes": base64.b64encode(wipes.tobytes()).decode("ascii"),
+    }
+
+
+def action_fcurves(action):
+    """Every F-curve of `action`, in all its layers, strips and slots."""
+    curves = []
+    for layer in getattr(action, "layers", ()):
+        for strip in layer.strips:
+            for bag in getattr(strip, "channelbags", ()):
+                curves.extend(bag.fcurves)
+    return curves or list(getattr(action, "fcurves", ()))
+
+
+def wipe_map_fingerprint(settings):
+    """A hash of what the wipe map is made from: the wiper action's keys and range, the windshield material, the
+    windshield and wiper meshes, and the rest placement of the wiper parents. A change to one of them makes the
+    saved map out of date."""
+    digest = hashlib.sha1()
+
+    def add(*values):
+        digest.update(repr(values).encode())
+
+    action = settings.wipers_action
+    root = settings.car_root_object
+    add("map", WIPE_MAP_COLUMNS, WIPE_MAP_MOMENTS, WIPE_SUBFRAMES)
+    add("material", settings.windshield_material.name if settings.windshield_material else None)
+    if action:
+        add("action", action.name, tuple(action.frame_range))
+        for curve in sorted(action_fcurves(action), key=lambda item: (item.data_path, item.array_index)):
+            points = np.zeros(len(curve.keyframe_points) * 2, dtype=np.float64)
+            curve.keyframe_points.foreach_get("co", points)
+            left = np.zeros(len(curve.keyframe_points) * 2, dtype=np.float64)
+            curve.keyframe_points.foreach_get("handle_left", left)
+            right = np.zeros(len(curve.keyframe_points) * 2, dtype=np.float64)
+            curve.keyframe_points.foreach_get("handle_right", right)
+            add(curve.data_path, curve.array_index, points.round(6).tobytes(), left.round(6).tobytes(),
+                right.round(6).tobytes(), tuple(point.interpolation for point in curve.keyframe_points))
+    if root:
+        to_root = root.matrix_world.inverted()
+        moved = animated_objects(settings, [action]) if action else []
+        for obj in sorted(moved, key=lambda item: item.name):
+            parent = to_root @ obj.parent.matrix_world if obj.parent else to_root
+            add("moved", obj.name, tuple(tuple(round(value, 6) for value in row) for row in parent))
+        for obj in sorted(windshield_meshes(settings) + wiper_blade_meshes(settings), key=lambda item: item.name):
+            points = np.zeros(len(obj.data.vertices) * 3, dtype=np.float64)
+            obj.data.vertices.foreach_get("co", points)
+            add("mesh", obj.name, points.round(6).tobytes(),
+                tuple(slot.material.name if slot.material else None for slot in obj.material_slots))
+        for obj in windshield_meshes(settings):
+            add("glass", obj.name, tuple(tuple(round(value, 6) for value in row) for row in to_root @ obj.matrix_world))
+    return digest.hexdigest()
+
+
+def saved_wipe_map(settings):
+    """The saved wipe map (the manifest's windshield entry), or None."""
+    if not settings.windshield_wipe_map:
+        return None
+    try:
+        config = json.loads(settings.windshield_wipe_map)
+    except ValueError:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def windshield_manifest_config(settings):
+    """The windshield entry the export writes: the saved wipe map as it was built. None without a windshield."""
+    if not settings.windshield_material:
+        return None
+    config = saved_wipe_map(settings)
+    if config is None:
+        raise ValueError("Build the wipe map")
+    if config.get("material") != settings.windshield_material.name:
+        raise ValueError("Build the wipe map again: the windshield material changed")
+    return config
+
+
+def validate_windshield(settings, errors, warnings):
+    """The windshield needs the wipers, its material on an exported mesh, and a saved wipe map."""
+    material = settings.windshield_material
+    if not material:
+        return
+    try:
+        windshield_manifest_config(settings)
+    except ValueError as error:
+        errors.append(str(error))
+    else:
+        if settings.windshield_wipe_map_fingerprint != wipe_map_fingerprint(settings):
+            warnings.append("Wipe map may be out of date: the wipers or the windshield changed since it was built")
+    if not settings.wipers_action:
+        errors.append("Windshield needs the Wipers action")
+    if not windshield_meshes(settings):
+        errors.append(f"Windshield material {material.name} must be on an exported mesh")
+        return
+    frame = windshield_frame(settings, bpy.context.evaluated_depsgraph_get())
+    if frame is None or frame["width"] <= 1e-3 or frame["height"] <= 1e-3:
+        errors.append("Windshield faces must span an area")
+    elif frame["turned"] > WINDSHIELD_TURNED_SHARE:
+        warnings.append(f"Windshield material {material.name} is also on faces turned away from the windshield "
+                        f"({frame['turned'] * 100:.0f}% of its area); raindrops show only on the windshield")
+    trees = node_trees(material.node_tree) if material.node_tree else []
+    see_through = getattr(material, "blend_method", "OPAQUE") != "OPAQUE" or any(
+        (socket.name == "Alpha" and (socket.is_linked or socket.default_value < 1.0))
+        or (socket.name.startswith("Transmission") and not socket.is_linked
+            and isinstance(socket.default_value, float) and socket.default_value > 0.0)
+        for tree in trees
+        for node in tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled"
+        for socket in node.inputs
+    )
+    if not see_through:
+        warnings.append(f"Windshield material {material.name} is not see-through")
+    if settings.wipers_action and not wiper_blade_meshes(settings):
+        errors.append("Wipers action must move a mesh")
 
 
 def import_needle_configs(settings, dashboard):
@@ -3285,6 +3634,7 @@ def validate_scene(settings):
 
     validate_needle_actions(settings, errors)
     validate_car_animations(settings, errors)
+    validate_windshield(settings, errors, warnings)
 
     exported_material_names = {
         material.name
@@ -4139,6 +4489,22 @@ class CarExporterSettings(PropertyGroup):
                     "its last frame; the game loops it while the wipers are on",
         type=bpy.types.Action,
     )
+    windshield_material: PointerProperty(
+        name="Windshield",
+        description="Material of the windshield glass that the wipers clean: in rain the game puts raindrops on "
+                    "it and the wipers clear them. Only this material gets raindrops",
+        type=bpy.types.Material,
+    )
+    windshield_wipe_map: StringProperty(options={"HIDDEN"})
+    windshield_wipe_map_fingerprint: StringProperty(options={"HIDDEN"})
+    windshield_wipe_map_built: StringProperty(options={"HIDDEN"})
+    show_wipe_map: BoolProperty(
+        name="Show Wipe Map",
+        description="Draw the saved wipe map on the windshield: how often a blade crosses each cell; while the "
+                    "timeline plays, cells clear when a blade leaves them and turn wet again",
+        default=False,
+        update=lambda _self, _context: redraw_all_areas(),
+    )
     roof_action: PointerProperty(
         name="Roof",
         description="Action that opens the roof: closed on its first frame, open on its last; the game plays it "
@@ -4867,6 +5233,11 @@ def clear_configuration_settings(settings):
     settings.rpm_needle_action = None
     settings.speed_needle_action = None
     settings.wipers_action = None
+    settings.windshield_material = None
+    settings.windshield_wipe_map = ""
+    settings.windshield_wipe_map_fingerprint = ""
+    settings.windshield_wipe_map_built = ""
+    settings.show_wipe_map = False
     settings.roof_action = None
     settings.colliders.clear()
     settings.down_force_points.clear()
@@ -5278,6 +5649,9 @@ def build_manifest(settings, lod_object_names=None):
         dashboard["speedNeedle"] = {"animation": settings.speed_needle_action.name}
 
     animations = {key: {"animation": action.name} for key, action in car_animation_picks(settings) if action}
+    windshield = windshield_manifest_config(settings)
+    if windshield:
+        animations["wipers"]["windshield"] = windshield
 
     body = {
         "obj": object_config_name(settings.car_root_object),
@@ -5658,6 +6032,31 @@ def iter_car_zip_export(context, settings, export_zip, apply_scales):
             for path in temp_path.rglob("*"):
                 if path.is_file():
                     archive.write(path, path.relative_to(temp_path).as_posix())
+
+
+class CAR_EXPORTER_OT_build_wipe_map(Operator):
+    bl_idname = "car_exporter.build_wipe_map"
+    bl_label = "Build Wipe Map"
+    bl_description = ("Play the wiper action and save, for each cell of the windshield, the moments a blade leaves "
+                      "it. The export writes this saved map")
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        settings = scene_settings(context)
+        try:
+            config = build_windshield_config(settings)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if config is None:
+            self.report({"ERROR"}, "Pick the Windshield material first")
+            return {"CANCELLED"}
+        settings.windshield_wipe_map = json.dumps(config)
+        settings.windshield_wipe_map_fingerprint = wipe_map_fingerprint(settings)
+        settings.windshield_wipe_map_built = time.strftime("%Y-%m-%d %H:%M")
+        redraw_all_areas()
+        self.report({"INFO"}, f"Wipe map built: {config['columns']} × {config['rows']} cells")
+        return {"FINISHED"}
 
 
 class CAR_EXPORTER_OT_validate_car(Operator):
@@ -7535,6 +7934,95 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
         return {"RUNNING_MODAL"}
 
 
+# The wipe map preview: its draw handler, and the saved map's cells decoded once for each saved map.
+wipe_map_preview = {"handler": None, "source": None, "moments": None}
+# Seconds of the cycle, as a part of it, in which a wiped cell turns wet again in the preview.
+WIPE_PREVIEW_WET_AGAIN = 0.55
+WIPE_PREVIEW_COUNT_COLOURS = (
+    (0.55, 0.55, 0.55, 0.25),
+    (0.71, 0.83, 0.96, 0.7),
+    (0.52, 0.72, 0.92, 0.7),
+    (0.22, 0.54, 0.87, 0.75),
+    (0.05, 0.27, 0.49, 0.8),
+)
+WIPE_PREVIEW_CLEAR = np.array((0.95, 0.95, 0.95, 0.15))
+WIPE_PREVIEW_WET = np.array((0.09, 0.37, 0.65, 0.75))
+
+
+def wipe_map_cells(config):
+    """The saved map's moments as a (rows, columns, moments) array of cycle places from 0 to 1, NaN for none."""
+    source = config["wipes"]
+    if wipe_map_preview["source"] != source:
+        raw = np.frombuffer(base64.b64decode(source), dtype=np.uint8).astype(np.float64)
+        raw = raw.reshape(config["rows"], config["columns"], WIPE_MAP_MOMENTS)
+        wipe_map_preview["moments"] = np.where(raw > 0, (raw - 1) / 255.0, np.nan)
+        wipe_map_preview["source"] = source
+    return wipe_map_preview["moments"]
+
+
+def draw_wipe_map():
+    context = bpy.context
+    settings = getattr(context.scene, "car_exporter", None) if context.scene else None
+    if not settings or not settings.show_wipe_map or not settings.car_root_object:
+        return
+    config = saved_wipe_map(settings)
+    if not config:
+        return
+    try:
+        moments = wipe_map_cells(config)
+    except (KeyError, ValueError, TypeError):
+        return
+    rows, columns = moments.shape[:2]
+    known = ~np.isnan(moments)
+    playing = bool(context.screen and context.screen.is_animation_playing) and settings.wipers_action is not None
+    if playing:
+        # Where the cycle is now, and how long ago a blade left each cell, as parts of the cycle.
+        start, end = settings.wipers_action.frame_range
+        scene = context.scene
+        place = ((scene.frame_current + scene.frame_subframe - start) % (end - start)) / (end - start)
+        ages = np.where(known, (place - np.nan_to_num(moments)) % 1.0, np.inf).min(axis=2)
+        wet = np.clip(np.where(np.isinf(ages), 1.0, ages / WIPE_PREVIEW_WET_AGAIN), 0.0, 1.0)
+        colours = WIPE_PREVIEW_CLEAR + (WIPE_PREVIEW_WET - WIPE_PREVIEW_CLEAR) * wet[..., None]
+    else:
+        palette = np.array(WIPE_PREVIEW_COUNT_COLOURS)
+        colours = palette[np.minimum(known.sum(axis=2), len(palette) - 1)]
+    root = settings.car_root_object.matrix_world
+    origin = game_position_to_blender(config["origin"])
+    across = game_position_to_blender(config["across"])
+    up = game_position_to_blender(config["up"])
+    cell = config["width"] / columns
+    # Two triangles for each cell, a little smaller than the cell so the grid shows.
+    low, high = 0.06, 0.94
+    offsets = np.array(((low, low), (high, low), (high, high), (low, low), (high, high), (low, high)))
+    ys, xs = np.mgrid[0:rows, 0:columns]
+    u = xs[..., None] + offsets[:, 0]
+    v = ys[..., None] + offsets[:, 1]
+    local = np.array(origin) + (u[..., None] * np.array(across) + v[..., None] * np.array(up)) * cell
+    matrix = np.array(root)
+    world = local.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    colour = np.repeat(colours.reshape(-1, 4), 6, axis=0)
+    shader = gpu.shader.from_builtin("FLAT_COLOR")
+    batch = batch_for_shader(shader, "TRIS", {"pos": world.astype(np.float32), "color": colour.astype(np.float32)})
+    # Drawn over everything: the curved glass would hide parts of the flat map.
+    gpu.state.blend_set("ALPHA")
+    gpu.state.depth_test_set("NONE")
+    shader.bind()
+    batch.draw(shader)
+    gpu.state.blend_set("NONE")
+
+
+def draw_wipe_map_rows(layout, settings):
+    row = layout.row(align=True)
+    row.operator("car_exporter.build_wipe_map", icon="FILE_REFRESH")
+    row.prop(settings, "show_wipe_map", text="Show", toggle=True, icon="HIDE_OFF" if settings.show_wipe_map else "HIDE_ON")
+    config = saved_wipe_map(settings)
+    if config:
+        layout.label(text=f"Wipe map {config.get('columns')} × {config.get('rows')} cells, built "
+                          f"{settings.windshield_wipe_map_built or 'earlier'}", icon="CHECKMARK")
+    else:
+        layout.label(text="No wipe map: build it before the export", icon="ERROR")
+
+
 def draw_split_prop(layout, data, prop_name, label=None, **kwargs):
     split = layout.split(factor=0.4, align=True)
     property_label = label or data.bl_rna.properties[prop_name].name
@@ -8059,6 +8547,9 @@ class CAR_EXPORTER_PT_car_export(Panel):
         box = layout.box()
         box.label(text="Animations")
         draw_split_prop(box, settings, "wipers_action")
+        draw_split_prop(box, settings, "windshield_material")
+        if settings.windshield_material:
+            draw_wipe_map_rows(box, settings)
         draw_split_prop(box, settings, "roof_action")
 
         box = layout.box()
@@ -8125,6 +8616,7 @@ class CAR_EXPORTER_PT_car_export(Panel):
 
 
 classes = (
+    CAR_EXPORTER_OT_build_wipe_map,
     CarBodyColorSettings,
     CarColliderSettings,
     CarDownForcePointSettings,
@@ -8175,6 +8667,7 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.car_exporter = PointerProperty(type=CarExporterSettings)
+    wipe_map_preview["handler"] = bpy.types.SpaceView3D.draw_handler_add(draw_wipe_map, (), "WINDOW", "POST_VIEW")
     if initialize_car_exporter_defaults_after_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(initialize_car_exporter_defaults_after_load)
     schedule_defaults_initialization()
@@ -8182,6 +8675,9 @@ def register():
 
 def unregister():
     hide_export_progress()
+    if wipe_map_preview["handler"] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(wipe_map_preview["handler"], "WINDOW")
+        wipe_map_preview["handler"] = None
     if bpy.app.timers.is_registered(initialize_car_exporter_defaults):
         bpy.app.timers.unregister(initialize_car_exporter_defaults)
     if initialize_car_exporter_defaults_after_load in bpy.app.handlers.load_post:

@@ -943,6 +943,51 @@ closed and the wipers at rest.
 }
 ```
 
+### Windshield
+
+**Windshield**, below Wipers, picks the material of the windshield glass. In
+rain the game puts raindrops on this material only, and the wipers clear them
+where their blades pass. Leave it empty for a car without raindrops; it needs
+the Wipers action.
+
+Give the windshield its own material, used by no other window: copy the shared
+glass material and assign the copy to the windshield meshes only. The exporter
+fits a flat frame to the LOD0 windshield faces, so side or roof windows with
+the same material skew it; Validate Car warns when over 10% of the material's
+area turns more than 40° away from the frame.
+
+- **Build Wipe Map** plays the wiper action (4 samples a frame) and records,
+  for each 2 cm-ish cell of the frame (64 columns), up to four moments of the
+  cycle at which a blade leaves the cell. Only LOD0 meshes that actually move
+  in the action count as blades, so parts the action holds still are ignored.
+  The map is saved in the `.blend`; the panel shows its size and build time.
+- **Show** draws the saved map on the windshield, over the model. Stopped, the
+  colour is how many moments each cell has (grey: never wiped). Playing, cells
+  clear as a blade leaves them and turn wet again.
+- **Export** writes the saved map as built; it does not rebuild it. Validate
+  Car and the export fail without a map or when the windshield material
+  changed, and Validate Car warns when the wiper action, the wiper meshes or
+  the windshield changed since the build. Build it again after such a change.
+
+```json
+{
+  "animations": {
+    "wipers": {
+      "animation": "wipers_cycle",
+      "windshield": {
+        "material": "Windshield",
+        "origin": [-0.69, 0.79, 0.54], "across": [1, 0, 0], "up": [0, 0.52, -0.85],
+        "width": 1.39, "height": 0.7, "columns": 64, "rows": 33,
+        "wipes": "<base64: rows × columns × 4 bytes, first row at origin>"
+      }
+    }
+  }
+}
+```
+
+Each `wipes` byte is 0 for no moment or 1 to 255 for the place in the cycle,
+`(byte - 1) / 255`. Import Car Manifest reads the map back with the material.
+
 `animations` is left out when neither action is picked. The player's car,
 replays, ghosts and multiplayer cars all play both from the driver's or the
 recorded switches; a car shown or a replay sought puts the roof straight where
