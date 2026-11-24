@@ -110,7 +110,8 @@ SOUND_SLOTS = {
     "tranny_off": {"label": "Transmission Off", "default": "tw_offlow_4.wav", "volume": 0.1},
     "tranny_on": {"label": "Transmission On", "default": "trany_power_high.wav", "volume": 0.6},
     "limiter": {"label": "Limiter", "default": "limiter.wav", "volume": 0.4},
-    "turbo": {"label": "Turbo", "default": "turbo_flutter.wav", "volume": 0.6},
+    "turbo": {"label": "Turbo", "default": "turbo_whine.wav", "volume": 2.5},
+    "turbo_blow": {"label": "Turbo Blow", "default": "turbo_flutter.wav", "volume": 0.36},
     "backfire": {"label": "Backfire", "default": "", "volume": 5.0},
     "traction_control": {"label": "Traction Control", "default": "", "rpm": 4000, "volume": 3.0},
     "engine_start": {"label": "Engine Start", "default": "", "volume": 0.8},
@@ -4649,6 +4650,35 @@ class CarExporterSettings(PropertyGroup):
         min=1.0,
         max=2.0,
     )
+    turbo_boost_rpm: IntProperty(
+        name="Full Boost RPM",
+        description="Engine speed where full throttle gives full boost. Below it the boost target falls with the Spool Curve",
+        default=4000,
+        min=1,
+    )
+    turbo_spool_curve: FloatProperty(
+        name="Spool Curve",
+        description="Exponent of the boost target below Full Boost RPM: (RPM / Full Boost RPM) ^ curve. Higher values give less boost at low RPM",
+        default=2.0,
+        min=0.1,
+        soft_max=5.0,
+    )
+    turbo_spool_time: FloatProperty(
+        name="Spool Time (s)",
+        description="Time constant of the turbo speed-up. After this time the turbo has 63% of its target speed",
+        default=0.5,
+        min=0.0,
+        soft_max=3.0,
+        unit="TIME",
+    )
+    turbo_spin_down_time: FloatProperty(
+        name="Spin-Down Time (s)",
+        description="Time constant of the turbo slow-down after a lift. A turbo that still spins gives boost again quickly",
+        default=1.5,
+        min=0.0,
+        soft_max=5.0,
+        unit="TIME",
+    )
     max_torque: FloatProperty(
         name="Maximum Torque (N·m)",
         description="Peak torque used to scale the editable torque curve",
@@ -4872,11 +4902,21 @@ class CarExporterSettings(PropertyGroup):
     )
     sound_turbo: PointerProperty(
         name="Turbo",
-        description="Turbo sound datablock played after boost is released",
+        description="Turbo whine loop; its pitch follows the turbo speed and its volume follows the turbo speed and boost",
         type=bpy.types.Sound,
     )
     sound_turbo_enabled: BoolProperty(
         name="Turbo Enabled",
+        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
+        default=True,
+    )
+    sound_turbo_blow: PointerProperty(
+        name="Turbo Blow",
+        description="Blow-off sound datablock played when the throttle closes under boost; less boost plays it higher and shorter",
+        type=bpy.types.Sound,
+    )
+    sound_turbo_blow_enabled: BoolProperty(
+        name="Turbo Blow Enabled",
         description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
         default=True,
     )
@@ -5066,8 +5106,15 @@ class CarExporterSettings(PropertyGroup):
     )
     sound_turbo_volume: FloatProperty(
         name="Volume",
-        description="Playback volume multiplier for the turbo sound",
-        default=0.6,
+        description="Playback volume multiplier for the turbo whine",
+        default=2.5,
+        min=0.0,
+        soft_max=3.0,
+    )
+    sound_turbo_blow_volume: FloatProperty(
+        name="Volume",
+        description="Playback volume multiplier for the turbo blow-off sound",
+        default=0.36,
         min=0.0,
         soft_max=1.0,
     )
@@ -5136,6 +5183,11 @@ class CarExporterSettings(PropertyGroup):
         default=False,
     )
     sound_turbo_override_volume: BoolProperty(
+        name="Override Volume",
+        description="Use this volume instead of the default volume",
+        default=False,
+    )
+    sound_turbo_blow_override_volume: BoolProperty(
         name="Override Volume",
         description="Use this volume instead of the default volume",
         default=False,
@@ -5269,6 +5321,10 @@ def clear_configuration_settings(settings):
     settings.auto_blip_duration = 0.0
     settings.turbo_enabled = False
     settings.turbo_boost = 1.0
+    settings.turbo_boost_rpm = 4000
+    settings.turbo_spool_curve = 2.0
+    settings.turbo_spool_time = 0.5
+    settings.turbo_spin_down_time = 1.5
     settings.max_torque = 1.0
     settings.torque_factor = 0.01
     for rpm in (1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000):
@@ -5333,6 +5389,10 @@ def initialize_configuration_settings(settings):
     settings.auto_blip_duration = 0.2
     settings.turbo_enabled = True
     settings.turbo_boost = 1.35
+    settings.turbo_boost_rpm = 4000
+    settings.turbo_spool_curve = 2.0
+    settings.turbo_spool_time = 0.5
+    settings.turbo_spin_down_time = 1.5
     settings.max_torque = 590.0
     settings.torque_factor = 1.0
     for rpm, value in {
@@ -5722,7 +5782,10 @@ def build_manifest(settings, lod_object_names=None):
             "turbo": {
                 "enabled": settings.turbo_enabled,
                 "boost": settings.turbo_boost,
-                "load": 0.0,
+                "boostRpm": settings.turbo_boost_rpm,
+                "spoolCurve": settings.turbo_spool_curve,
+                "spoolTime": settings.turbo_spool_time,
+                "spinDownTime": settings.turbo_spin_down_time,
             },
         },
         "body": body,
@@ -7921,6 +7984,10 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
         turbo = engine.get("turbo", {})
         settings.turbo_enabled = turbo.get("enabled", settings.turbo_enabled)
         settings.turbo_boost = turbo.get("boost", settings.turbo_boost)
+        settings.turbo_boost_rpm = int(round(turbo.get("boostRpm", settings.turbo_boost_rpm)))
+        settings.turbo_spool_curve = turbo.get("spoolCurve", settings.turbo_spool_curve)
+        settings.turbo_spool_time = turbo.get("spoolTime", settings.turbo_spool_time)
+        settings.turbo_spin_down_time = turbo.get("spinDownTime", settings.turbo_spin_down_time)
         set_object_pointer(settings, "steering_wheel_object", steering_wheel.get("obj", ""))
         settings.steering_wheel_spin_axis = GAME_AXIS_TO_BLENDER.get(
             tuple(steering_wheel.get("spinLocalAxis", [0, 0, -1])),
@@ -8524,7 +8591,14 @@ class CAR_EXPORTER_PT_car_export(Panel):
         draw_split_prop(box, settings, "turbo_enabled")
         turbo_boost = box.column()
         turbo_boost.enabled = settings.turbo_enabled
-        draw_split_prop(turbo_boost, settings, "turbo_boost")
+        for prop in (
+            "turbo_boost",
+            "turbo_boost_rpm",
+            "turbo_spool_curve",
+            "turbo_spool_time",
+            "turbo_spin_down_time",
+        ):
+            draw_split_prop(turbo_boost, settings, prop)
 
         box = layout.box()
         box.label(text="Torque Curve")

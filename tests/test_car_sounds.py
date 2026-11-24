@@ -168,7 +168,7 @@ class CarSoundTests(unittest.TestCase):
     def test_slot_order_and_sound_datablock_inputs(self):
         self.assertEqual(list(self.constants["SOUND_SLOTS"]), [
             "idle", "off_low", "off_mid", "off_high", "on_low", "on_mid", "on_high",
-            "tranny_off", "tranny_on", "limiter", "turbo", "backfire", "traction_control",
+            "tranny_off", "tranny_on", "limiter", "turbo", "turbo_blow", "backfire", "traction_control",
             "engine_start", "gear_grinding", "gear_change", "brake_squeal", "horn",
         ])
         self.assertEqual({node.target.id for node in self.pointers},
