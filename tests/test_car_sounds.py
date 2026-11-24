@@ -1,4 +1,4 @@
-"""Sound-slot manifest round trips using exporter code; no Blender required."""
+"""Engine fields and sound-slot manifest round trips using exporter code; no Blender required."""
 import ast
 import math
 import re
@@ -10,12 +10,13 @@ import unittest
 
 
 ADDON = Path(__file__).resolve().parents[1] / "addons/vectorg_car_exporter/__init__.py"
-NEW_SLOTS = ("idle", "on_mid", "off_mid", "backfire", "traction_control", "engine_start", "gear_grinding", "gear_change", "brake_squeal", "horn")
+NEW_SLOTS = ("backfire", "gear_grinding", "gear_change", "brake_squeal", "horn")
 SOUND_HELPERS = {
     "sound_sample_path", "sound_export_name", "validate_sound_sample",
     "export_sound_samples", "load_manifest_sound_samples",
-    "sound_reference_rpm",
+    "build_engine_sound", "engine_has_crank_choice", "engine_sound_errors",
 }
+DEFAULT_ENGINE = {"cylinders": 4, "alignment": "inline", "displacement": 2.0, "cam": "stock", "exhaust": "stock"}
 
 
 def sound_datablock(filepath, packed=None, library=None):
@@ -32,14 +33,14 @@ class CarSoundTests(unittest.TestCase):
         cls.constants = {}
         for node in cls.tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-                if node.targets[0].id in ("SOUND_SLOTS", "SOUND_RPM_SLOTS"):
+                if node.targets[0].id == "SOUND_SLOTS":
                     cls.constants[node.targets[0].id] = ast.literal_eval(node.value)
         settings_class = next(node for node in cls.tree.body
                               if isinstance(node, ast.ClassDef) and node.name == "CarExporterSettings")
         cls.defaults = {}
         cls.pointers = []
         for node in settings_class.body:
-            if isinstance(node, ast.AnnAssign) and node.target.id.startswith("sound_"):
+            if isinstance(node, ast.AnnAssign) and node.target.id.startswith(("sound_", "engine_")):
                 if node.annotation.func.id == "PointerProperty":
                     cls.pointers.append(node)
                     cls.defaults[node.target.id] = None
@@ -113,7 +114,43 @@ class CarSoundTests(unittest.TestCase):
 
     def test_unassigned_slots_export_empty_default_entries(self):
         self.assertEqual(self.export(self.settings()),
-                         {"pitchOffset": 0, **{slot: {} for slot in self.constants["SOUND_SLOTS"]}})
+                         {"engine": DEFAULT_ENGINE, **{slot: {} for slot in self.constants["SOUND_SLOTS"]}})
+
+    def test_engine_fields_export_first_with_crank_only_for_a_v8(self):
+        for cylinders, alignment, crank in [("8", "v", True), ("8", "inline", False), ("6", "v", False), ("4", "flat", False)]:
+            with self.subTest(cylinders=cylinders, alignment=alignment):
+                settings = self.settings()
+                settings.engine_cylinders = cylinders
+                settings.engine_alignment = alignment
+                settings.engine_displacement = 5.7
+                settings.engine_crank = "flat-plane"
+                settings.engine_cam = "race"
+                settings.engine_exhaust = "straight-pipe"
+                sounds = self.export(settings)
+                self.assertEqual(list(sounds)[0], "engine")
+                expected = {"cylinders": int(cylinders), "alignment": alignment, "displacement": 5.7}
+                if crank:
+                    expected["crank"] = "flat-plane"
+                expected.update({"cam": "race", "exhaust": "straight-pipe"})
+                self.assertEqual(sounds["engine"], expected)
+
+    def test_engine_field_errors_follow_the_game_rules(self):
+        errors = self.execute([])["engine_sound_errors"]
+        for cylinders, alignment, valid in [("3", "inline", True), ("3", "v", False), ("5", "flat", False),
+                                             ("12", "v", True), ("4", "flat", True), ("1", "inline", True)]:
+            with self.subTest(cylinders=cylinders, alignment=alignment):
+                settings = self.settings()
+                settings.engine_cylinders = cylinders
+                settings.engine_alignment = alignment
+                self.assertEqual(errors(settings) == [], valid)
+
+    def test_engine_defaults_and_choices(self):
+        self.assertEqual(
+            {key: self.defaults[key] for key in ("engine_cylinders", "engine_alignment", "engine_displacement",
+                                                 "engine_crank", "engine_cam", "engine_exhaust")},
+            {"engine_cylinders": "4", "engine_alignment": "inline", "engine_displacement": 2.0,
+             "engine_crank": "cross-plane", "engine_cam": "stock", "engine_exhaust": "stock"},
+        )
 
     def test_horn_exports_custom_default_or_disabled(self):
         for mode in ("custom", "omitted", "disabled"):
@@ -137,39 +174,18 @@ class CarSoundTests(unittest.TestCase):
                 self.execute([self.import_loop], settings=imported, sounds=sounds, loaded_sounds=loaded)
                 self.assertEqual(self.export(imported), sounds)
 
-    def test_engine_reference_rpm_must_be_positive(self):
-        for slot in self.constants["SOUND_RPM_SLOTS"]:
-            for rpm in [0, -1, float("nan"), float("inf"), True]:
-                with self.subTest(slot=slot, rpm=rpm):
-                    settings = self.settings()
-                    setattr(settings, f"sound_{slot}", sound_datablock("sample.wav", packed=b"audio"))
-                    setattr(settings, f"sound_{slot}_rpm", rpm)
-                    with self.assertRaisesRegex(ValueError, "reference RPM must be a finite positive number"):
-                        self.export(settings)
-
-    def test_import_rejects_zero_reference_rpm_for_every_engine_slot(self):
-        for slot in self.constants["SOUND_SLOTS"]:
-            result, errors = self.validate_import({slot: {"source": "sample.wav", "rpm": 0}})
-            if slot in self.constants["SOUND_RPM_SLOTS"]:
-                self.assertEqual(result, {"CANCELLED"})
-                self.assertIn("must be positive", errors[0])
-            else:
-                self.assertIsNone(result)
-
     def test_import_ignores_legacy_loop_flags(self):
         for slot in self.constants["SOUND_SLOTS"]:
             for loop in [True, False, "invalid"]:
                 with self.subTest(slot=slot, loop=loop):
                     self.assertEqual(
-                        self.validate_import({slot: {"source": "sample.wav", "rpm": 1000, "loop": loop}}),
+                        self.validate_import({slot: {"source": "sample.wav", "loop": loop}}),
                         (None, []),
                     )
 
     def test_slot_order_and_sound_datablock_inputs(self):
         self.assertEqual(list(self.constants["SOUND_SLOTS"]), [
-            "idle", "off_low", "off_mid", "off_high", "on_low", "on_mid", "on_high",
-            "tranny_off", "tranny_on", "limiter", "turbo", "backfire", "traction_control",
-            "engine_start", "gear_grinding", "gear_change", "brake_squeal", "horn",
+            "tranny_off", "tranny_on", "turbo", "backfire", "gear_grinding", "gear_change", "brake_squeal", "horn",
         ])
         self.assertEqual({node.target.id for node in self.pointers},
                          {f"sound_{slot}" for slot in self.constants["SOUND_SLOTS"]})
@@ -180,10 +196,9 @@ class CarSoundTests(unittest.TestCase):
             self.assertNotIn("loop", meta)
             self.assertEqual(self.defaults[f"sound_{slot}_enabled"], True)
             self.assertEqual(self.defaults[f"sound_{slot}_volume"], meta["volume"])
-            self.assertEqual(f"sound_{slot}_rpm" in self.defaults, slot in self.constants["SOUND_RPM_SLOTS"])
-            self.assertEqual("rpm" in meta, slot in self.constants["SOUND_RPM_SLOTS"])
-            if slot in self.constants["SOUND_RPM_SLOTS"]:
-                self.assertEqual(self.defaults[f"sound_{slot}_rpm"], meta["rpm"])
+            self.assertNotIn(f"sound_{slot}_rpm", self.defaults)
+            self.assertNotIn("rpm", meta)
+        self.assertNotIn("sound_pitch_offset", self.defaults)
 
     def test_new_slots_round_trip_custom_omitted_and_disabled(self):
         for slot in NEW_SLOTS:
@@ -193,15 +208,10 @@ class CarSoundTests(unittest.TestCase):
                     if mode != "omitted":
                         setattr(settings, f"sound_{slot}", sound_datablock(f"//{slot}.wav", packed=b"audio"))
                     setattr(settings, f"sound_{slot}_enabled", mode != "disabled")
-                    if slot in self.constants["SOUND_RPM_SLOTS"]:
-                        setattr(settings, f"sound_{slot}_rpm", 3200)
                     setattr(settings, f"sound_{slot}_volume", 0.65)
                     sounds = self.export(settings)
                     if mode == "custom":
-                        expected = {"source": f"{slot}.wav"}
-                        if slot in self.constants["SOUND_RPM_SLOTS"]:
-                            expected["rpm"] = 3200
-                        expected["volume"] = 0.65
+                        expected = {"source": f"{slot}.wav", "volume": 0.65}
                         self.assertEqual(sounds[slot], expected)
                     elif mode == "disabled":
                         self.assertIsNone(sounds[slot])
@@ -239,11 +249,11 @@ class CarSoundTests(unittest.TestCase):
 
     def test_override_off_or_custom_file_or_disabled_ignores_override(self):
         settings = self.settings(override_volume=True)
-        settings.sound_idle = sound_datablock("//idle.wav", packed=b"audio")
-        settings.sound_limiter_enabled = False
+        settings.sound_tranny_off = sound_datablock("//tranny_off.wav", packed=b"audio")
+        settings.sound_turbo_enabled = False
         sounds = self.export(settings)
-        self.assertEqual(sounds["idle"], {"source": "idle.wav", "rpm": 1000, "volume": settings.sound_idle_volume})
-        self.assertIsNone(sounds["limiter"])
+        self.assertEqual(sounds["tranny_off"], {"source": "tranny_off.wav", "volume": settings.sound_tranny_off_volume})
+        self.assertIsNone(sounds["turbo"])
 
     def test_custom_sound_without_override_keeps_the_default_volume(self):
         settings = self.settings(override_volume=False)
@@ -258,23 +268,18 @@ class CarSoundTests(unittest.TestCase):
         self.assertIs(imported.sound_tranny_on_override_volume, False)
         self.assertEqual(self.export(imported), sounds)
 
-    def test_import_rejects_rpm_without_source(self):
-        result, errors = self.validate_import({"idle": {"rpm": 1000, "volume": 1}})
-        self.assertEqual(result, {"CANCELLED"})
-        self.assertIn("rpm requires a source", errors[0])
-
     def test_empty_entry_imports_as_enabled_default_sound(self):
-        sounds = {"pitchOffset": 0, "engine_start": {}, "turbo": None}
+        sounds = {"engine": DEFAULT_ENGINE, "gear_change": {}, "turbo": None}
         self.assertEqual(self.validate_import(sounds), (None, []))
         self.assertEqual(self.execute([])["load_manifest_sound_samples"](sounds, self.root / "manifest.json"), {})
         imported = self.settings(override_volume=True)
         self.execute([self.import_loop], settings=imported, sounds=sounds, loaded_sounds={})
-        self.assertIs(imported.sound_engine_start_enabled, True)
-        self.assertIs(imported.sound_engine_start_override_volume, False)
-        self.assertIsNone(imported.sound_engine_start)
+        self.assertIs(imported.sound_gear_change_enabled, True)
+        self.assertIs(imported.sound_gear_change_override_volume, False)
+        self.assertIsNone(imported.sound_gear_change)
         self.assertIs(imported.sound_turbo_enabled, False)
         exported = self.export(imported)
-        self.assertEqual(exported["engine_start"], {})
+        self.assertEqual(exported["gear_change"], {})
         self.assertIsNone(exported["turbo"])
 
     def test_custom_sound_switch_still_omits_all_slots_when_disabled(self):
@@ -282,7 +287,7 @@ class CarSoundTests(unittest.TestCase):
         settings.use_custom_sounds = False
         for slot in NEW_SLOTS:
             setattr(settings, f"sound_{slot}", sound_datablock(f"{slot}.wav"))
-        self.assertEqual(self.export(settings), {"pitchOffset": 0})
+        self.assertEqual(self.export(settings), {"engine": DEFAULT_ENGINE})
 
     def test_reset_restores_new_slot_defaults(self):
         reset = next(node for node in self.tree.body
@@ -293,22 +298,18 @@ class CarSoundTests(unittest.TestCase):
         for slot in NEW_SLOTS:
             setattr(settings, f"sound_{slot}", sound_datablock("custom.wav"))
             setattr(settings, f"sound_{slot}_enabled", False)
-            if slot in self.constants["SOUND_RPM_SLOTS"]:
-                setattr(settings, f"sound_{slot}_rpm", 5000)
             setattr(settings, f"sound_{slot}_volume", 0.9)
         self.execute([reset_loop], settings=settings)
         for slot in NEW_SLOTS:
-            suffixes = ("", "_enabled", "_rpm", "_volume") if slot in self.constants["SOUND_RPM_SLOTS"] \
-                else ("", "_enabled", "_volume")
-            for suffix in suffixes:
+            for suffix in ("", "_enabled", "_volume"):
                 key = f"sound_{slot}{suffix}"
                 self.assertEqual(getattr(settings, key), self.defaults[key])
 
     def test_packed_audio_exports_without_its_original_file(self):
         settings = self.settings()
-        settings.sound_idle = sound_datablock("//missing/engine.wav", packed=b"packed\x00audio")
+        settings.sound_horn = sound_datablock("//missing/horn.wav", packed=b"packed\x00audio")
         self.execute([])["export_sound_samples"](settings, self.sound_dir)
-        self.assertEqual((self.sound_dir / self.export(settings)["idle"]["source"]).read_bytes(), b"packed\x00audio")
+        self.assertEqual((self.sound_dir / self.export(settings)["horn"]["source"]).read_bytes(), b"packed\x00audio")
 
     def test_extensionless_packed_audio_exports_with_its_container_extension(self):
         for header, extension in [
@@ -318,38 +319,38 @@ class CarSoundTests(unittest.TestCase):
             (b"FORM\x00\x00\x00\x00AIFF", ".aiff"), (b"ID3", ".mp3"),
         ]:
             settings = self.settings()
-            settings.sound_on_high = sound_datablock("//on_high", packed=header)
+            settings.sound_tranny_on = sound_datablock("//tranny_on", packed=header)
             self.execute([])["export_sound_samples"](settings, self.sound_dir)
-            filename = self.export(settings)["on_high"]["source"]
-            self.assertEqual(filename, "on_high" + extension)
+            filename = self.export(settings)["tranny_on"]["source"]
+            self.assertEqual(filename, "tranny_on" + extension)
             self.assertEqual((self.sound_dir / filename).read_bytes(), header)
 
     def test_extensionless_unpacked_wav_and_datablock_names_keep_extensions(self):
-        source = self.root / "on_high"
+        source = self.root / "tranny_on"
         source.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
         filename = self.execute([])["sound_export_name"]
-        self.assertEqual(filename(sound_datablock("//engine.wav"), "idle"), "idle.wav")
-        self.assertEqual(filename(sound_datablock(str(source)), "on_high"), "on_high.wav")
+        self.assertEqual(filename(sound_datablock("//horn.wav"), "horn"), "horn.wav")
+        self.assertEqual(filename(sound_datablock(str(source)), "tranny_on"), "tranny_on.wav")
         sound = sound_datablock("", packed=b"audio")
-        sound.name = "Engine.m4a.001"
-        self.assertEqual(filename(sound, "idle"), "idle.m4a")
+        sound.name = "Horn.m4a.001"
+        self.assertEqual(filename(sound, "horn"), "horn.m4a")
 
     def test_unknown_extensionless_audio_is_not_exported_under_a_guessed_extension(self):
         with self.assertRaisesRegex(ValueError, "Cannot determine audio extension"):
-            self.execute([])["sound_export_name"](sound_datablock("", packed=b"unknown"), "idle")
+            self.execute([])["sound_export_name"](sound_datablock("", packed=b"unknown"), "horn")
 
     def test_unpacked_and_linked_sounds_resolve_their_own_paths(self):
-        (self.root / "engine.wav").write_bytes(b"local")
+        (self.root / "whine.wav").write_bytes(b"local")
         library_dir = self.root / "library"
         library_dir.mkdir()
-        (library_dir / "engine.wav").write_bytes(b"linked")
+        (library_dir / "whine.wav").write_bytes(b"linked")
         settings = self.settings()
-        settings.sound_on_low = sound_datablock("//engine.wav")
-        settings.sound_off_low = sound_datablock("//engine.wav", library=SimpleNamespace(filepath=str(library_dir / "car.blend")))
+        settings.sound_tranny_on = sound_datablock("//whine.wav")
+        settings.sound_tranny_off = sound_datablock("//whine.wav", library=SimpleNamespace(filepath=str(library_dir / "car.blend")))
         self.execute([])["export_sound_samples"](settings, self.sound_dir)
         # Same source filename must not overwrite a different slot's recording.
-        self.assertEqual((self.sound_dir / "on_low.wav").read_bytes(), b"local")
-        self.assertEqual((self.sound_dir / "off_low.wav").read_bytes(), b"linked")
+        self.assertEqual((self.sound_dir / "tranny_on.wav").read_bytes(), b"local")
+        self.assertEqual((self.sound_dir / "tranny_off.wav").read_bytes(), b"linked")
 
     def test_missing_unpacked_and_empty_packed_sounds_are_rejected(self):
         validate = self.execute([])["validate_sound_sample"]
@@ -359,11 +360,11 @@ class CarSoundTests(unittest.TestCase):
 
     def test_disabled_sound_is_not_validated_or_exported(self):
         settings = self.settings()
-        settings.sound_idle = sound_datablock("//missing.wav")
-        settings.sound_idle_enabled = False
+        settings.sound_horn = sound_datablock("//missing.wav")
+        settings.sound_horn_enabled = False
         self.execute([])["export_sound_samples"](settings, self.sound_dir)
         self.assertEqual(list(self.sound_dir.iterdir()), [])
-        self.assertIsNone(self.export(settings)["idle"])
+        self.assertIsNone(self.export(settings)["horn"])
 
     def test_all_slot_files_match_the_exported_manifest(self):
         settings = self.settings()
@@ -380,7 +381,7 @@ class CarSoundTests(unittest.TestCase):
         load = self.execute([])["load_manifest_sound_samples"]
         for invalid in ["../outside.wav", "missing.wav", str(self.root / "outside.wav")]:
             with self.assertRaises(ValueError):
-                load({"tranny_off": {"source": "valid.wav"}, "idle": {"source": invalid}}, self.root / "manifest.json")
+                load({"tranny_off": {"source": "valid.wav"}, "horn": {"source": invalid}}, self.root / "manifest.json")
             self.assertEqual(self.loaded, {})
 
     def test_import_reports_audio_decode_failure(self):
@@ -390,8 +391,8 @@ class CarSoundTests(unittest.TestCase):
             raise RuntimeError("Unsupported audio")
 
         self.bpy.data.sounds.load = fail_load
-        with self.assertRaisesRegex(ValueError, "Unable to load manifest sound idle"):
-            self.execute([])["load_manifest_sound_samples"]({"idle": {"source": "invalid.wav"}}, self.root / "manifest.json")
+        with self.assertRaisesRegex(ValueError, "Unable to load manifest sound horn"):
+            self.execute([])["load_manifest_sound_samples"]({"horn": {"source": "invalid.wav"}}, self.root / "manifest.json")
 
 
 if __name__ == "__main__":

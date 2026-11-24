@@ -100,26 +100,67 @@ TIRE_TYPE_ITEMS = (
 TIRE_TYPES = frozenset(item[0] for item in TIRE_TYPE_ITEMS)
 
 SOUND_SLOTS = {
-    "idle": {"label": "Idle", "default": "", "rpm": 1000, "volume": 0.4},
-    "off_low": {"label": "Off Low", "default": "BAC_Mono_offlow.wav", "rpm": 1000, "volume": 0.3},
-    "off_mid": {"label": "Off Mid", "default": "", "rpm": 1000, "volume": 0.3},
-    "off_high": {"label": "Off High", "default": "BAC_Mono_offveryhigh.wav", "rpm": 1000, "volume": 0.3},
-    "on_low": {"label": "On Low", "default": "BAC_Mono_onlow.wav", "rpm": 1000, "volume": 0.4},
-    "on_mid": {"label": "On Mid", "default": "", "rpm": 1000, "volume": 0.4},
-    "on_high": {"label": "On High", "default": "BAC_Mono_onhigh.wav", "rpm": 1000, "volume": 0.5},
     "tranny_off": {"label": "Transmission Off", "default": "tw_offlow_4.wav", "volume": 0.1},
     "tranny_on": {"label": "Transmission On", "default": "trany_power_high.wav", "volume": 0.6},
-    "limiter": {"label": "Limiter", "default": "limiter.wav", "volume": 0.4},
     "turbo": {"label": "Turbo", "default": "turbo_flutter.wav", "volume": 0.6},
     "backfire": {"label": "Backfire", "default": "", "volume": 5.0},
-    "traction_control": {"label": "Traction Control", "default": "", "rpm": 4000, "volume": 3.0},
-    "engine_start": {"label": "Engine Start", "default": "", "volume": 0.8},
     "gear_grinding": {"label": "Gear Grinding", "default": "", "volume": 0.8},
     "gear_change": {"label": "Gear Change", "default": "", "volume": 1.0},
     "brake_squeal": {"label": "Brake Squeal", "default": "", "volume": 0.5},
     "horn": {"label": "Horn", "default": "", "volume": 1.0},
 }
-SOUND_RPM_SLOTS = {"idle", "on_high", "on_mid", "on_low", "off_high", "off_mid", "off_low", "traction_control"}
+
+# Engine fields of the synthesized engine sound (manifest sounds.engine). The game builds the engine
+# from them and from the car's idle RPM, redline RPM and turbo.
+ENGINE_CYLINDER_ITEMS = [(str(n), str(n), f"{n} cylinders") for n in (1, 2, 3, 4, 5, 6, 8, 10, 12)]
+ENGINE_ALIGNMENT_ITEMS = [
+    ("inline", "Inline", "Cylinders in one row"),
+    ("v", "V", "Two banks in a V"),
+    ("flat", "Flat", "Two opposed banks"),
+]
+ENGINE_CRANK_ITEMS = [
+    ("cross-plane", "Cross-plane", "Deep, uneven V8 burble"),
+    ("flat-plane", "Flat-plane", "Smooth, high-pitched V8"),
+]
+ENGINE_CAM_ITEMS = [
+    ("stock", "Stock", "Mild cam"),
+    ("sport", "Sport", "Longer duration and more lift"),
+    ("race", "Race", "Race cam"),
+]
+ENGINE_EXHAUST_ITEMS = [
+    ("stock", "Stock", "Muffled exhaust"),
+    ("sport", "Sport", "Light muffling"),
+    ("straight-pipe", "Straight-pipe", "No muffler"),
+]
+
+
+def engine_sound_errors(settings):
+    """Combinations of engine fields that the game refuses."""
+    errors = []
+    cylinders = int(settings.engine_cylinders)
+    if settings.engine_alignment != "inline" and cylinders % 2:
+        errors.append("A V or flat engine needs an even number of cylinders")
+    if not 0.05 <= settings.engine_displacement <= 20.0:
+        errors.append("Engine displacement must be between 0.05 and 20 L")
+    return errors
+
+
+def engine_has_crank_choice(settings):
+    return settings.engine_alignment == "v" and settings.engine_cylinders == "8"
+
+
+def build_engine_sound(settings):
+    engine = {
+        "cylinders": int(settings.engine_cylinders),
+        "alignment": settings.engine_alignment,
+        "displacement": settings.engine_displacement,
+    }
+    if engine_has_crank_choice(settings):
+        engine["crank"] = settings.engine_crank
+    engine["cam"] = settings.engine_cam
+    engine["exhaust"] = settings.engine_exhaust
+    return engine
+
 
 ORIENTATION_DOT_THRESHOLD = math.cos(math.radians(1.0))
 # Minimum suspension-length change per metre of wheel travel along a pivot arm.
@@ -266,15 +307,6 @@ def validate_sound_sample(sound):
             raise ValueError(f'Sound "{sound.name}" has empty packed data')
     else:
         sound_sample_path(sound)
-
-
-def sound_reference_rpm(settings, slot):
-    if slot not in SOUND_RPM_SLOTS:
-        return None
-    rpm = getattr(settings, f"sound_{slot}_rpm")
-    if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(rpm) or rpm <= 0:
-        raise ValueError(f"Sound {slot} reference RPM must be a finite positive number")
-    return rpm
 
 
 def export_sound_samples(settings, sounds_path):
@@ -3674,6 +3706,8 @@ def validate_scene(settings):
 
     validate_lights_scene(settings, exported_material_names, errors, warnings)
 
+    errors.extend(f"Engine: {error}" for error in engine_sound_errors(settings))
+
     if settings.use_custom_sounds:
         for slot in SOUND_SLOTS:
             if not getattr(settings, f"sound_{slot}_enabled"):
@@ -3683,7 +3717,6 @@ def validate_scene(settings):
                 try:
                     validate_sound_sample(sound)
                     sound_export_name(sound, slot)
-                    sound_reference_rpm(settings, slot)
                 except ValueError as error:
                     errors.append(f"Sound {slot}: {error}")
 
@@ -4532,17 +4565,49 @@ class CarExporterSettings(PropertyGroup):
     traction_control: FloatProperty(default=1.0, min=0.0, max=1.0, options={"HIDDEN"})
     # Retained as a hidden migration source for blend files saved with preset schema 3.
     max_steering_angle: FloatProperty(default=50.0, min=1.0, max=90.0, options={"HIDDEN"})
+    engine_cylinders: EnumProperty(
+        name="Cylinders",
+        description="Number of cylinders of the engine",
+        items=ENGINE_CYLINDER_ITEMS,
+        default="4",
+    )
+    engine_alignment: EnumProperty(
+        name="Alignment",
+        description="Layout of the cylinders. V and flat engines need an even number of cylinders",
+        items=ENGINE_ALIGNMENT_ITEMS,
+        default="inline",
+    )
+    engine_displacement: FloatProperty(
+        name="Displacement (L)",
+        description="Engine displacement in litres",
+        default=2.0,
+        min=0.05,
+        max=20.0,
+        step=10,
+        precision=1,
+    )
+    engine_crank: EnumProperty(
+        name="Crank",
+        description="Crankshaft of a V8",
+        items=ENGINE_CRANK_ITEMS,
+        default="cross-plane",
+    )
+    engine_cam: EnumProperty(
+        name="Cam",
+        description="Camshaft profile",
+        items=ENGINE_CAM_ITEMS,
+        default="stock",
+    )
+    engine_exhaust: EnumProperty(
+        name="Exhaust",
+        description="Exhaust sound",
+        items=ENGINE_EXHAUST_ITEMS,
+        default="stock",
+    )
     use_custom_sounds: BoolProperty(
         name="Use Custom Sounds",
         description="Configure each vehicle sound to inherit the default, use a custom file, or be disabled",
         default=False,
-    )
-    sound_pitch_offset: IntProperty(
-        name="Pitch Offset (cents)",
-        description="Vehicle-wide engine sample pitch offset; 100 cents equals one semitone",
-        default=0,
-        min=-2400,
-        max=2400,
     )
     body_colors: CollectionProperty(type=CarBodyColorSettings)
     active_body_color_index: IntProperty(name="Active Body Color", default=0, update=update_active_body_color)
@@ -4751,125 +4816,6 @@ class CarExporterSettings(PropertyGroup):
         description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
         default=True,
     )
-    sound_idle: PointerProperty(
-        name="Idle",
-        description="Engine sound datablock used near idle RPM",
-        type=bpy.types.Sound,
-    )
-    sound_idle_enabled: BoolProperty(
-        name="Idle Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_idle_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the idle sample",
-        default=1000,
-        min=1,
-    )
-    sound_idle_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the idle sound",
-        default=0.4,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_on_mid: PointerProperty(
-        name="On Mid",
-        description="Mid-RPM engine sound datablock used while throttle is applied",
-        type=bpy.types.Sound,
-    )
-    sound_on_mid_enabled: BoolProperty(
-        name="On Mid Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_on_mid_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the on mid sample",
-        default=1000,
-        min=1,
-    )
-    sound_on_mid_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the on mid sound",
-        default=0.4,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_off_mid: PointerProperty(
-        name="Off Mid",
-        description="Mid-RPM engine sound datablock used while the throttle is released",
-        type=bpy.types.Sound,
-    )
-    sound_off_mid_enabled: BoolProperty(
-        name="Off Mid Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_off_mid_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the off mid sample",
-        default=1000,
-        min=1,
-    )
-    sound_off_mid_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the off mid sound",
-        default=0.3,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_on_high: PointerProperty(
-        name="On High",
-        description="High-RPM engine sound datablock used while throttle is applied",
-        type=bpy.types.Sound,
-    )
-    sound_on_high_enabled: BoolProperty(
-        name="On High Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_on_low: PointerProperty(
-        name="On Low",
-        description="Low-RPM engine sound datablock used while throttle is applied",
-        type=bpy.types.Sound,
-    )
-    sound_on_low_enabled: BoolProperty(
-        name="On Low Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_off_high: PointerProperty(
-        name="Off High",
-        description="High-RPM engine sound datablock used while the throttle is released",
-        type=bpy.types.Sound,
-    )
-    sound_off_high_enabled: BoolProperty(
-        name="Off High Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_off_low: PointerProperty(
-        name="Off Low",
-        description="Low-RPM engine sound datablock used while the throttle is released",
-        type=bpy.types.Sound,
-    )
-    sound_off_low_enabled: BoolProperty(
-        name="Off Low Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_limiter: PointerProperty(
-        name="Limiter",
-        description="Sound datablock played while the engine is touching the rev limiter",
-        type=bpy.types.Sound,
-    )
-    sound_limiter_enabled: BoolProperty(
-        name="Limiter Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
     sound_turbo: PointerProperty(
         name="Turbo",
         description="Turbo sound datablock played after boost is released",
@@ -4889,39 +4835,6 @@ class CarExporterSettings(PropertyGroup):
         name="Backfire Enabled",
         description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
         default=True,
-    )
-    sound_traction_control: PointerProperty(
-        name="Traction Control",
-        description="Engine stutter loop played while traction control cuts power; its pitch and speed follow engine RPM",
-        type=bpy.types.Sound,
-    )
-    sound_traction_control_enabled: BoolProperty(
-        name="Traction Control Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_traction_control_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the traction control sample",
-        default=4000,
-        min=1,
-    )
-    sound_engine_start: PointerProperty(
-        name="Engine Start",
-        description="Starter sound datablock played while the engine is starting",
-        type=bpy.types.Sound,
-    )
-    sound_engine_start_enabled: BoolProperty(
-        name="Engine Start Enabled",
-        description="Use the default sound when no datablock is assigned, use the assigned custom sound, or turn off to disable it",
-        default=True,
-    )
-    sound_engine_start_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the engine start sound",
-        default=0.8,
-        min=0.0,
-        soft_max=1.0,
     )
     sound_gear_grinding: PointerProperty(
         name="Gear Grinding",
@@ -5005,65 +4918,6 @@ class CarExporterSettings(PropertyGroup):
         min=0.0,
         soft_max=1.0,
     )
-    sound_on_high_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the high-RPM throttle-on sample",
-        default=1000,
-        min=1,
-    )
-    sound_on_high_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the high-RPM throttle-on sound",
-        default=0.5,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_on_low_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the low-RPM throttle-on sample",
-        default=1000,
-        min=1,
-    )
-    sound_on_low_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the low-RPM throttle-on sound",
-        default=0.4,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_off_high_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the high-RPM throttle-off sample",
-        default=1000,
-        min=1,
-    )
-    sound_off_high_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the high-RPM throttle-off sound",
-        default=0.3,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_off_low_rpm: IntProperty(
-        name="RPM",
-        description="Reference engine speed for pitching the low-RPM throttle-off sample",
-        default=1000,
-        min=1,
-    )
-    sound_off_low_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the low-RPM throttle-off sound",
-        default=0.3,
-        min=0.0,
-        soft_max=1.0,
-    )
-    sound_limiter_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the rev-limiter sound",
-        default=0.4,
-        min=0.0,
-        soft_max=1.0,
-    )
     sound_turbo_volume: FloatProperty(
         name="Volume",
         description="Playback volume multiplier for the turbo sound",
@@ -5078,48 +4932,6 @@ class CarExporterSettings(PropertyGroup):
         min=0.0,
         soft_max=10.0,
     )
-    sound_traction_control_volume: FloatProperty(
-        name="Volume",
-        description="Playback volume multiplier for the traction-control sound",
-        default=3.0,
-        min=0.0,
-        soft_max=10.0,
-    )
-    sound_idle_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_off_low_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_off_mid_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_off_high_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_on_low_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_on_mid_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_on_high_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
     sound_tranny_off_override_volume: BoolProperty(
         name="Override Volume",
         description="Use this volume instead of the default volume",
@@ -5130,27 +4942,12 @@ class CarExporterSettings(PropertyGroup):
         description="Use this volume instead of the default volume",
         default=False,
     )
-    sound_limiter_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
     sound_turbo_override_volume: BoolProperty(
         name="Override Volume",
         description="Use this volume instead of the default volume",
         default=False,
     )
     sound_backfire_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_traction_control_override_volume: BoolProperty(
-        name="Override Volume",
-        description="Use this volume instead of the default volume",
-        default=False,
-    )
-    sound_engine_start_override_volume: BoolProperty(
         name="Override Volume",
         description="Use this volume instead of the default volume",
         default=False,
@@ -5253,7 +5050,12 @@ def clear_configuration_settings(settings):
     settings.traction_control = 0.0
     settings.max_steering_angle = 1.0
     settings.use_custom_sounds = False
-    settings.sound_pitch_offset = 0
+    settings.engine_cylinders = "4"
+    settings.engine_alignment = "inline"
+    settings.engine_displacement = 2.0
+    settings.engine_crank = "cross-plane"
+    settings.engine_cam = "stock"
+    settings.engine_exhaust = "stock"
     settings.drive = "awd"
     settings.hp = 1.0
     settings.max_rpm = 1
@@ -5282,8 +5084,6 @@ def clear_configuration_settings(settings):
         setattr(settings, f"sound_{slot}", None)
         setattr(settings, f"sound_{slot}_override_volume", False)
         setattr(settings, f"sound_{slot}_volume", meta["volume"])
-        if slot in SOUND_RPM_SLOTS:
-            setattr(settings, f"sound_{slot}_rpm", meta["rpm"])
     settings.guide_length = 4.5
     settings.guide_width = 2.0
     settings.guide_wheelbase = 2.7
@@ -5619,7 +5419,7 @@ def compact_manifest_floats(value):
 
 
 def build_manifest(settings, lod_object_names=None):
-    sounds = {"pitchOffset": settings.sound_pitch_offset}
+    sounds = {"engine": build_engine_sound(settings)}
     if settings.use_custom_sounds:
         for slot in SOUND_SLOTS:
             if not getattr(settings, f"sound_{slot}_enabled"):
@@ -5632,9 +5432,6 @@ def build_manifest(settings, lod_object_names=None):
                     sounds[slot]["volume"] = getattr(settings, f"sound_{slot}_volume")
                 continue
             sounds[slot] = {"source": sound_export_name(sound, slot)}
-            rpm = sound_reference_rpm(settings, slot)
-            if rpm is not None:
-                sounds[slot]["rpm"] = rpm
             if getattr(settings, f"sound_{slot}_override_volume"):
                 sounds[slot]["volume"] = getattr(settings, f"sound_{slot}_volume")
 
@@ -7455,14 +7252,26 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
         if not isinstance(sounds, dict):
             self.report({"ERROR"}, "Manifest sounds must be an object")
             return {"CANCELLED"}
-        sound_pitch_offset = sounds.get("pitchOffset", 0)
-        if (
-            isinstance(sound_pitch_offset, bool)
-            or not isinstance(sound_pitch_offset, (int, float))
-            or not math.isfinite(sound_pitch_offset)
-            or not -2400 <= sound_pitch_offset <= 2400
-        ):
-            self.report({"ERROR"}, "Manifest sounds.pitchOffset must be between -2400 and 2400 cents")
+        engine_sound = sounds.get("engine")
+        if not isinstance(engine_sound, dict):
+            self.report({"ERROR"}, "Manifest sounds.engine must be an object")
+            return {"CANCELLED"}
+        cylinders = engine_sound.get("cylinders")
+        if isinstance(cylinders, bool) or str(cylinders) not in {item[0] for item in ENGINE_CYLINDER_ITEMS}:
+            self.report({"ERROR"}, "Manifest sounds.engine.cylinders must be 1, 2, 3, 4, 5, 6, 8, 10 or 12")
+            return {"CANCELLED"}
+        for field, items in (("alignment", ENGINE_ALIGNMENT_ITEMS), ("cam", ENGINE_CAM_ITEMS), ("exhaust", ENGINE_EXHAUST_ITEMS)):
+            if engine_sound.get(field) not in {item[0] for item in items}:
+                self.report({"ERROR"}, f"Manifest sounds.engine.{field} is not valid")
+                return {"CANCELLED"}
+        crank = engine_sound.get("crank", "cross-plane")
+        if crank not in {item[0] for item in ENGINE_CRANK_ITEMS}:
+            self.report({"ERROR"}, "Manifest sounds.engine.crank is not valid")
+            return {"CANCELLED"}
+        displacement = engine_sound.get("displacement")
+        if (isinstance(displacement, bool) or not isinstance(displacement, (int, float))
+                or not math.isfinite(displacement) or not 0.05 <= displacement <= 20.0):
+            self.report({"ERROR"}, "Manifest sounds.engine.displacement must be between 0.05 and 20 L")
             return {"CANCELLED"}
         for slot in SOUND_SLOTS:
             if slot not in sounds or sounds[slot] is None:
@@ -7471,21 +7280,13 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
             if not isinstance(sound, dict):
                 self.report({"ERROR"}, f"Manifest sounds.{slot} must be an object or null")
                 return {"CANCELLED"}
-            if "source" not in sound:
-                if "rpm" in sound:
-                    self.report({"ERROR"}, f"Manifest sounds.{slot}.rpm requires a source")
-                    return {"CANCELLED"}
-            elif not isinstance(sound["source"], str) or not sound["source"].strip():
+            if "source" in sound and (not isinstance(sound["source"], str) or not sound["source"].strip()):
                 self.report({"ERROR"}, f"Manifest sounds.{slot}.source must be a non-empty string")
                 return {"CANCELLED"}
-            for field, default in (("rpm", 1000), ("volume", 1)):
-                value = sound.get(field, default)
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                    self.report({"ERROR"}, f"Manifest sounds.{slot}.{field} must be a finite non-negative number")
-                    return {"CANCELLED"}
-                if field == "rpm" and slot in SOUND_RPM_SLOTS and value <= 0:
-                    self.report({"ERROR"}, f"Manifest sounds.{slot}.rpm must be positive")
-                    return {"CANCELLED"}
+            value = sound.get("volume", 1)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                self.report({"ERROR"}, f"Manifest sounds.{slot}.volume must be a finite non-negative number")
+                return {"CANCELLED"}
         body = data.get("body")
         if not isinstance(body, dict):
             self.report({"ERROR"}, "Manifest body must be an object")
@@ -7771,7 +7572,12 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
         settings.family = "" if data["family"] == settings.car_id else data["family"]
         settings.stage = data["stage"]
         settings.unlock_price = data["unlockPrice"]
-        settings.sound_pitch_offset = round(sound_pitch_offset)
+        settings.engine_cylinders = str(cylinders)
+        settings.engine_alignment = engine_sound["alignment"]
+        settings.engine_displacement = float(displacement)
+        settings.engine_crank = crank
+        settings.engine_cam = engine_sound["cam"]
+        settings.engine_exhaust = engine_sound["exhaust"]
         settings.use_custom_sounds = any(slot in sounds for slot in SOUND_SLOTS)
         for slot, meta in SOUND_SLOTS.items():
             sound = sounds.get(slot)
@@ -7781,8 +7587,6 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
             if not isinstance(sound, dict):
                 continue
             setattr(settings, f"sound_{slot}_volume", sound.get("volume", meta["volume"]))
-            if slot in SOUND_RPM_SLOTS:
-                setattr(settings, f"sound_{slot}_rpm", sound.get("rpm", meta["rpm"]))
         track_types = data.get("trackTypes")
         if isinstance(track_types, list):
             tags = set(track_types)
@@ -8602,7 +8406,14 @@ class CAR_EXPORTER_PT_car_export(Panel):
 
         box = layout.box()
         box.label(text="Audio")
-        draw_split_prop(box, settings, "sound_pitch_offset")
+        draw_split_prop(box, settings, "engine_cylinders")
+        draw_split_prop(box, settings, "engine_alignment")
+        draw_split_prop(box, settings, "engine_displacement")
+        if engine_has_crank_choice(settings):
+            draw_split_prop(box, settings, "engine_crank")
+        draw_split_prop(box, settings, "engine_cam")
+        draw_split_prop(box, settings, "engine_exhaust")
+        box.separator(type="LINE")
         draw_split_prop(box, settings, "use_custom_sounds")
         if settings.use_custom_sounds:
             box.separator(type="LINE")
@@ -8621,8 +8432,6 @@ class CAR_EXPORTER_PT_car_export(Panel):
                 sound_picker = controls.split(factor=0.4, align=True)
                 sound_picker.label(text="Sound")
                 sound_picker.template_ID(settings, f"sound_{slot}", open="sound.open")
-                if slot in SOUND_RPM_SLOTS and getattr(settings, f"sound_{slot}") is not None:
-                    draw_split_prop(controls, settings, f"sound_{slot}_rpm")
                 volume = controls.split(factor=0.4, align=True)
                 volume.label(text=settings.bl_rna.properties[f"sound_{slot}_volume"].name)
                 volume_row = volume.row(align=True)
