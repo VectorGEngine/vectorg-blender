@@ -625,6 +625,168 @@ def calculate_max_speed_brake_force_kg(settings, preset):
     return front_force_kg, rear_force_kg, deceleration_g
 
 
+# Tire constants and curves mirror the game's vehicleTire.ts.
+TIRE_PRESSURE_MIN = 1.0
+TIRE_PRESSURE_MAX = 3.8
+TIRE_PRESSURE_NOMINAL = 2.0
+TIRE_DEFLECTION_MAX = 0.035
+TIRE_MIN_RADIUS_FRACTION = 0.7
+TIRE_STIFFNESS_RATIO = 4.0
+# Matches the engine's steepest supported road contact.
+MIN_SUPPORT_COS = 0.1
+
+
+def tire_rate(pressure):
+    return 0.4 + 0.6 * (pressure / TIRE_PRESSURE_NOMINAL)
+
+
+def tire_stiffness_multiplier(pressure):
+    rate = TIRE_STIFFNESS_RATIO * tire_rate(pressure)
+    return (rate / (1.0 + rate)) * ((1.0 + TIRE_STIFFNESS_RATIO) / TIRE_STIFFNESS_RATIO)
+
+
+def tire_squash(radius, pressure):
+    """Radius lost to tire deflection at the static load, as the game's tireLoadedRadius."""
+    softest = 1.0 / tire_rate(TIRE_PRESSURE_MIN)
+    hardest = 1.0 / tire_rate(TIRE_PRESSURE_MAX)
+    deflection = TIRE_DEFLECTION_MAX * (1.0 / tire_rate(pressure) - hardest) / (softest - hardest)
+    return radius - max(radius - deflection, radius * TIRE_MIN_RADIUS_FRACTION)
+
+
+def _sub(a, b):
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+
+
+def _add(a, b):
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+
+
+def _scale(a, factor):
+    return [a[0] * factor, a[1] * factor, a[2] * factor]
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _length(a):
+    return math.sqrt(_dot(a, a))
+
+
+def suspension_travel_path(mount, joint, pivot):
+    """Joint position, travel direction and motion ratio for a spring length, in game axes.
+
+    Mirrors the game's suspensionGeometry.ts: a straight slide along mount to joint,
+    or a swing about the pivot that keeps the pivot-to-joint distance.
+    """
+    to_joint = _sub(joint, mount)
+    base = _length(to_joint)
+    direction = _scale(to_joint, 1.0 / base)
+    if pivot is None:
+        return base, direction, lambda length: (_add(mount, _scale(direction, length)), direction, 1.0)
+    to_mount = _sub(mount, pivot)
+    arm_joint = _sub(joint, pivot)
+    mount_distance = _length(to_mount)
+    arm_length = _length(arm_joint)
+    normal = _cross(to_mount, arm_joint)
+    sine = _length(normal)
+    axis = _scale(normal, 1.0 / sine)
+    mount_direction = _scale(to_mount, 1.0 / mount_distance)
+
+    def rotate(vector, angle):
+        cos, sin = math.cos(angle), math.sin(angle)
+        return _add(_add(_scale(vector, cos), _scale(_cross(axis, vector), sin)), _scale(axis, _dot(axis, vector) * (1.0 - cos)))
+
+    def at(length):
+        cosine = (mount_distance ** 2 + arm_length ** 2 - length ** 2) / (2.0 * mount_distance * arm_length)
+        angle = math.acos(min(1.0, max(-1.0, cosine)))
+        spoke = rotate(mount_direction, angle)
+        ratio = mount_distance * math.sin(angle) / length if length > 0 else 0.0
+        return _add(pivot, _scale(spoke, arm_length)), _cross(axis, spoke), ratio
+
+    return base, direction, at
+
+
+def calculate_suspension_offset(settings, preset, axle):
+    """Rod length that rests the axle's wheels at their modeled height, and the mean spring sag.
+
+    The resting joint sits below the modeled joint by the tire squash, so the body
+    keeps its modeled height. There the spring must carry the wheel's share of the
+    weight, split by the centre of mass as the game splits it; the spring's free
+    point is that many metres of squash further out.
+    """
+    total_mass = sum(collider.mass for collider in settings.colliders)
+    if total_mass <= 0.0:
+        raise ValueError("Collider mass must be greater than zero")
+    if not settings.car_root_object or not settings.center_of_mass_object:
+        raise ValueError("Car Root and Center of Mass are required")
+    wheel_preset = getattr(preset, axle)
+    if wheel_preset.suspension_stiffness <= 0.0:
+        raise ValueError("Suspension stiffness must be greater than zero")
+
+    shared_wheels = {(wheel.group, wheel.key): wheel for wheel in settings.wheels}
+    centers = {}
+    for group, key, _steering in WHEEL_KEYS:
+        wheel = shared_wheels.get((group, key))
+        if not wheel or not wheel.suspension_ref or not wheel.hub_ref or not wheel.wheel_ref:
+            raise ValueError("All wheel mounts, joints and spin objects are required")
+        centers[(group, key)] = blender_position_to_game(wheel.wheel_ref.matrix_world.translation)
+    center_of_mass = blender_position_to_game(settings.center_of_mass_object.matrix_world.translation)
+
+    def lever(value, positive, negative):
+        span = positive - negative
+        return min(1.0, max(0.0, (value - negative) / span)) if abs(span) > 1e-9 else 0.5
+
+    front_z = (centers[("front", "l")][2] + centers[("front", "r")][2]) / 2.0
+    rear_z = (centers[("rear", "l")][2] + centers[("rear", "r")][2]) / 2.0
+    axle_share = lever(center_of_mass[2], front_z, rear_z)
+    if axle == "rear":
+        axle_share = 1.0 - axle_share
+    left_share = lever(center_of_mass[0], centers[(axle, "l")][0], centers[(axle, "r")][0])
+
+    wheel_rate = wheel_preset.suspension_stiffness * tire_stiffness_multiplier(wheel_preset.pressure)
+    offsets = []
+    sags = []
+    for key, side_share in (("l", left_share), ("r", 1.0 - left_share)):
+        wheel = shared_wheels[(axle, key)]
+        mount = blender_position_to_game(wheel.suspension_ref.matrix_world.translation)
+        joint = blender_position_to_game(wheel.hub_ref.matrix_world.translation)
+        pivot = blender_position_to_game(wheel.pivot_ref.matrix_world.translation) if wheel.pivot_ref else None
+        base, direction, at = suspension_travel_path(mount, joint, pivot)
+
+        def ratio(length):
+            _point, tangent, motion_ratio = at(length)
+            return motion_ratio / max(-tangent[1], MIN_SUPPORT_COS)
+
+        load = total_mass * NEWTONS_PER_KILOGRAM * axle_share * side_share
+        reference = ratio(base)
+        low = base - wheel_preset.bump_travel
+        high = base + wheel_preset.droop_travel
+        target_height = joint[1] - tire_squash(wheel.radius, wheel_preset.pressure)
+        if not at(high)[0][1] <= target_height <= at(low)[0][1]:
+            raise ValueError(f"{axle.title()} {key.upper()} tire squash moves the wheel past its bump or droop stop")
+        # The spring length that puts the joint at the target height; joint height falls as the spring extends.
+        for _iteration in range(60):
+            middle = (low + high) / 2.0
+            if at(middle)[0][1] > target_height:
+                low = middle
+            else:
+                high = middle
+        rest = (low + high) / 2.0
+        # Squash that carries the load there, as the engine turns spring force into road reaction.
+        sag = load * reference * reference / (wheel_rate * ratio(rest))
+        offsets.append(rest + sag - base)
+        sags.append(sag)
+    offset = sum(offsets) / len(offsets)
+    if not -0.25 <= offset <= 0.5:
+        raise ValueError(f"Required suspension offset {offset * 1000.0:.0f} mm is outside -250 to 500 mm")
+    return offset, sum(sags) / len(sags)
+
+
 def create_car_helper(context, settings, name, display_type, display_size, helper_prop):
     car_obj = settings.car_root_object
     if not car_obj:
@@ -3538,8 +3700,8 @@ def validate_scene(settings):
                 wheel.bump_travel,
                 wheel.droop_travel,
                 wheel.suspension_stiffness,
-                wheel.damping_relaxation,
-                wheel.damping_compression,
+                wheel.damping_bump,
+                wheel.damping_rebound,
                 wheel.max_brake_force,
                 wheel.grip_factor,
             )):
@@ -3547,31 +3709,27 @@ def validate_scene(settings):
             if not -15.0 <= wheel.caster <= 15.0:
                 errors.append(f"{label} {group} caster must be between -15 and 15 degrees")
             if any(value < 0 for value in (
-                wheel.suspension_stiffness,
-                wheel.damping_relaxation,
-                wheel.damping_compression,
+                wheel.damping_bump,
+                wheel.damping_rebound,
                 wheel.max_brake_force,
             )):
                 errors.append(f"{label} {group} handling values must be non-negative")
+            if not wheel.suspension_stiffness > 0:
+                errors.append(f"{label} {group} suspension stiffness must be positive")
             if not 0.5 <= wheel.grip_factor <= 2.0:
                 errors.append(f"{label} {group} wheel grip factor must be between 0.5 and 2.0")
+            if not -0.25 <= wheel.suspension_offset <= 0.5:
+                errors.append(f"{label} {group} suspension offset must be between -0.25 and 0.5 m")
             if wheel.bump_travel <= 0 or wheel.droop_travel <= 0:
-                errors.append(f"{label} {group} bump and droop travel must be positive")
-            elif not -wheel.bump_travel <= wheel.suspension_offset <= wheel.droop_travel:
-                errors.append(
-                    f"{label} {group} suspension offset must stay between the bump stop and full droop"
-                )
+                errors.append(f"{label} {group} bump and droop must be positive")
             for key in ("l", "r"):
                 rest_length = wheel_rest_lengths.get((group, key))
                 if rest_length is None:
                     continue
-                if rest_length + wheel.suspension_offset <= 0:
-                    errors.append(
-                        f"{label} {group} suspension offset collapses the {key.upper()} wheel rest length"
-                    )
+                # The stops are fixed to the body; the offset moves only where the spring is free.
                 if rest_length - wheel.bump_travel <= 0:
                     errors.append(
-                        f"{label} {group} bump travel reaches the {key.upper()} wheel mount"
+                        f"{label} {group} bump reaches the {key.upper()} wheel mount"
                     )
                 arm = wheel_arms.get((group, key))
                 if arm is not None:
@@ -3964,6 +4122,24 @@ class CarWheelPresetSettings(PropertyGroup):
     def set_max_brake_force_kg(self, value):
         self.max_brake_force = value * NEWTONS_PER_KILOGRAM
 
+    def get_suspension_stiffness_kg(self):
+        return self.suspension_stiffness / NEWTONS_PER_KILOGRAM
+
+    def set_suspension_stiffness_kg(self, value):
+        self.suspension_stiffness = value * NEWTONS_PER_KILOGRAM
+
+    def get_damping_bump_kg(self):
+        return self.damping_bump / NEWTONS_PER_KILOGRAM
+
+    def set_damping_bump_kg(self, value):
+        self.damping_bump = value * NEWTONS_PER_KILOGRAM
+
+    def get_damping_rebound_kg(self):
+        return self.damping_rebound / NEWTONS_PER_KILOGRAM
+
+    def set_damping_rebound_kg(self, value):
+        self.damping_rebound = value * NEWTONS_PER_KILOGRAM
+
     group: StringProperty(name="Group", default="front")
     key: StringProperty(name="Key", default="l")
     tire_type: EnumProperty(
@@ -3998,44 +4174,71 @@ class CarWheelPresetSettings(PropertyGroup):
     )
     suspension_offset: FloatProperty(
         name="Suspension Offset (m)",
-        description="Change to suspension rest length in metres; positive moves the wheel farther from the mount and negative moves it closer",
-        default=0.0,
+        description=(
+            "Rod length, as in Assetto Corsa: where the spring is free, past the modeled Joint position. "
+            "Positive lifts the car; the bump and droop stops stay on the body"
+        ),
+        default=0.1,
         min=-0.25,
-        max=0.25,
+        max=0.5,
         unit="LENGTH",
     )
     bump_travel: FloatProperty(
-        name="Bump Travel (m)",
-        description="Compression from the modeled Joint position to the rigid bump stop; the wheel never moves closer to the mount",
+        name="Bump (m)",
+        description="Compression from the modeled Joint position to the rigid bump stop",
         default=0.1,
         min=0.001,
         unit="LENGTH",
     )
     droop_travel: FloatProperty(
-        name="Droop Travel (m)",
-        description="Extension from the modeled Joint position to full droop, where an airborne wheel hangs",
+        name="Droop (m)",
+        description="Extension from the modeled Joint position to the full-droop stop, where an airborne wheel hangs",
         default=0.1,
         min=0.001,
         unit="LENGTH",
     )
     suspension_stiffness: FloatProperty(
-        name="Suspension Stiffness",
-        description="Spring strength based on compression distance; higher values make the suspension firmer and reduce compression",
-        default=80.0,
+        name="Suspension Stiffness (N/m)",
+        description="Wheel rate in newtons per metre; exported as is",
+        default=4000.0 * NEWTONS_PER_KILOGRAM,
         min=0.0,
     )
-    damping_relaxation: FloatProperty(
-        name="Damping Relaxation",
-        description="Resistance while the suspension extends; higher values slow rebound and reduce bouncing",
-        default=2.6,
+    suspension_stiffness_kg: FloatProperty(
+        name="Suspension Stiffness (kg/m)",
+        description="Wheel rate: kilograms that squash the spring one metre at the wheel; exported in N/m",
+        min=0.0,
+        get=get_suspension_stiffness_kg,
+        set=set_suspension_stiffness_kg,
+    )
+    damping_bump: FloatProperty(
+        name="Bump Damping (N·s/m)",
+        description="Damper force while the suspension compresses, at the wheel, in newton-seconds per metre; exported as is",
+        default=200.0 * NEWTONS_PER_KILOGRAM,
         min=0.0,
     )
-    damping_compression: FloatProperty(
-        name="Damping Compression",
-        description="Resistance while the suspension compresses; higher values resist rapid compression over bumps",
-        default=2.0,
+    damping_bump_kg: FloatProperty(
+        name="Bump Damping (kg·s/m)",
+        description="Damper force while the suspension compresses; higher values resist rapid compression over bumps; exported in N·s/m",
+        min=0.0,
+        get=get_damping_bump_kg,
+        set=set_damping_bump_kg,
+    )
+    damping_rebound: FloatProperty(
+        name="Rebound Damping (N·s/m)",
+        description="Damper force while the suspension extends, at the wheel, in newton-seconds per metre; exported as is",
+        default=300.0 * NEWTONS_PER_KILOGRAM,
         min=0.0,
     )
+    damping_rebound_kg: FloatProperty(
+        name="Rebound Damping (kg·s/m)",
+        description="Damper force while the suspension extends; higher values slow rebound and reduce bouncing; exported in N·s/m",
+        min=0.0,
+        get=get_damping_rebound_kg,
+        set=set_damping_rebound_kg,
+    )
+    # Retained as hidden migration sources: mass-normalized damping saved before Bump and Rebound.
+    damping_relaxation: FloatProperty(default=2.6, options={"HIDDEN"})
+    damping_compression: FloatProperty(default=2.0, options={"HIDDEN"})
     max_brake_force: FloatProperty(name="Max Brake Force (N)", default=1000.0, min=0.0)
     max_brake_force_kg: FloatProperty(
         name="Max Brake Force (kg)",
@@ -5451,8 +5654,8 @@ def wheel_preset_config(wheel):
         "bumpTravel": wheel.bump_travel,
         "droopTravel": wheel.droop_travel,
         "suspensionStiffness": wheel.suspension_stiffness,
-        "dampingRelaxation": wheel.damping_relaxation,
-        "dampingCompression": wheel.damping_compression,
+        "dampingBump": wheel.damping_bump,
+        "dampingRebound": wheel.damping_rebound,
         "maxBrakeForce": wheel.max_brake_force,
         "gripFactor": wheel.grip_factor,
     }
@@ -6150,6 +6353,38 @@ class CAR_EXPORTER_OT_estimate_brake_force(Operator):
         self.report(
             {"INFO"},
             f"{self.axle.title()} brake force set to {force_kg:.0f} kg ({deceleration_g:.2f} g estimate)",
+        )
+        return {"FINISHED"}
+
+
+class CAR_EXPORTER_OT_calculate_suspension_offset(Operator):
+    bl_idname = "car_exporter.calculate_suspension_offset"
+    bl_label = "Calculate Suspension Offset"
+    bl_description = "Set the rod length that rests the car at its modeled height with this stiffness and tire pressure"
+    bl_options = {"REGISTER", "UNDO"}
+
+    axle: EnumProperty(
+        items=(("front", "Front", ""), ("rear", "Rear", "")),
+        options={"HIDDEN"},
+    )
+
+    def execute(self, context):
+        settings = scene_settings(context)
+        ensure_default_wheels(settings)
+        ensure_default_presets(settings)
+        preset = active_preset(settings)
+        if not preset:
+            self.report({"ERROR"}, "Add a car preset before calculating the suspension offset")
+            return {"CANCELLED"}
+        try:
+            offset, sag = calculate_suspension_offset(settings, preset, self.axle)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        getattr(preset, self.axle).suspension_offset = offset
+        self.report(
+            {"INFO"},
+            f"{self.axle.title()} suspension offset set to {offset * 1000.0:.0f} mm (spring sag {sag * 1000.0:.0f} mm)",
         )
         return {"FINISHED"}
 
@@ -6870,12 +7105,12 @@ def default_wheel_preset_values(group):
         "camber": -4.0 if front_wheel else -3.0,
         "caster": 6.0 if front_wheel else 0.0,
         "toe": -0.15 if front_wheel else 0.2,
-        "suspension_offset": 0.0,
+        "suspension_offset": 0.1,
         "bump_travel": 0.1,
         "droop_travel": 0.1,
-        "suspension_stiffness": 80.0,
-        "damping_relaxation": 2.6,
-        "damping_compression": 2.0,
+        "suspension_stiffness": 4000.0 * NEWTONS_PER_KILOGRAM,
+        "damping_bump": 200.0 * NEWTONS_PER_KILOGRAM,
+        "damping_rebound": 300.0 * NEWTONS_PER_KILOGRAM,
         "max_brake_force": 1000.0,
         "grip_factor": 1.0,
     }
@@ -6938,6 +7173,7 @@ def ensure_preset_wheels(preset, source_wheels=None):
             "suspension_stiffness": wheel.suspension_stiffness,
             "damping_relaxation": wheel.damping_relaxation,
             "damping_compression": wheel.damping_compression,
+            **set_damping_values(wheel),
             "max_brake_force": wheel.max_brake_force,
             "grip_factor": wheel.grip_factor,
         }
@@ -6972,35 +7208,62 @@ def ensure_preset_wheels(preset, source_wheels=None):
         wheel.camber = values["camber"]
         wheel.caster = values["caster"]
         wheel.toe = values["toe"]
-        wheel.suspension_offset = values["suspension_offset"]
-        wheel.bump_travel = values["bump_travel"]
-        wheel.droop_travel = values["droop_travel"]
-        wheel.suspension_stiffness = values["suspension_stiffness"]
-        wheel.damping_relaxation = values["damping_relaxation"]
-        wheel.damping_compression = values["damping_compression"]
-        wheel.max_brake_force = values["max_brake_force"]
-        wheel.grip_factor = values["grip_factor"]
+        apply_wheel_preset_values(values, wheel)
+
+
+DAMPING_FIELDS = ("damping_bump", "damping_rebound")
+
+
+def set_damping_values(source):
+    """Bump and Rebound only where they were set; unset they mark a file for the load migration."""
+    return {field: getattr(source, field) for field in DAMPING_FIELDS if source.is_property_set(field)}
 
 
 def wheel_preset_values(source):
     return {
-        field: getattr(source, field)
-        for field in (
-            "tire_type",
-            "pressure",
-            "camber",
-            "caster",
-            "toe",
-            "suspension_offset",
-            "bump_travel",
-            "droop_travel",
-            "suspension_stiffness",
-            "damping_relaxation",
-            "damping_compression",
-            "max_brake_force",
-            "grip_factor",
-        )
+        **{
+            field: getattr(source, field)
+            for field in (
+                "tire_type",
+                "pressure",
+                "camber",
+                "caster",
+                "toe",
+                "suspension_offset",
+                "bump_travel",
+                "droop_travel",
+                "suspension_stiffness",
+                "damping_relaxation",
+                "damping_compression",
+                "max_brake_force",
+                "grip_factor",
+            )
+        },
+        **set_damping_values(source),
     }
+
+
+def migrate_preset_suspension_units(settings):
+    """Converts presets saved before Bump and Rebound to the wheel-rate units.
+
+    Those presets stored stiffness and damping per kilogram of car, and the game held
+    the car at its modeled height with a preload. Each axle whose Bump Damping was
+    never set gets its values times the car mass, and the rod length that rests the
+    car at its modeled height. Bump and droop travel keep their meaning.
+    """
+    mass = sum(collider.mass for collider in settings.colliders)
+    for preset in settings.presets:
+        for group in ("front", "rear"):
+            wheel = getattr(preset, group)
+            if wheel.is_property_set("damping_bump") or mass <= 0.0:
+                continue
+            wheel.suspension_stiffness = wheel.suspension_stiffness * mass
+            wheel.damping_bump = wheel.damping_compression * mass
+            wheel.damping_rebound = wheel.damping_relaxation * mass
+            try:
+                wheel.suspension_offset, _sag = calculate_suspension_offset(settings, preset, group)
+            except ValueError as error:
+                print(f"VectorG car exporter: {preset.display_name} {group} suspension offset not calculated: {error}")
 
 
 def apply_wheel_preset_values(values, target):
@@ -7077,6 +7340,7 @@ def ensure_default_presets(settings):
             preset.front_anti_roll_bar_stiffness = 15.0
             preset.rear_anti_roll_bar_stiffness = 15.0
         settings.preset_schema_version = 8
+    migrate_preset_suspension_units(settings)
     settings.active_preset_index = min(
         max(settings.active_preset_index, 0),
         len(settings.presets) - 1,
@@ -7759,7 +8023,7 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
                 wheel_data = group_wheels[key]
                 finite_fields = (
                     "pressure", "camber", "toe", "suspensionOffset",
-                    "suspensionStiffness", "dampingRelaxation", "dampingCompression",
+                    "suspensionStiffness", "dampingBump", "dampingRebound",
                     "maxBrakeForce", "gripFactor",
                 )
                 finite_fields += ("caster",)
@@ -7780,11 +8044,11 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
                 if not -15.0 <= caster <= 15.0:
                     self.report({"ERROR"}, f"Manifest preset {preset_index} {group} {key.upper()} caster is invalid")
                     return {"CANCELLED"}
-                if not -0.25 <= wheel_data["suspensionOffset"] <= 0.25:
+                if not -0.25 <= wheel_data["suspensionOffset"] <= 0.5:
                     self.report({"ERROR"}, f"Manifest preset {preset_index} {group} {key.upper()} suspensionOffset is invalid")
                     return {"CANCELLED"}
                 non_negative_fields = (
-                    "suspensionStiffness", "dampingRelaxation", "dampingCompression",
+                    "suspensionStiffness", "dampingBump", "dampingRebound",
                     "maxBrakeForce",
                 )
                 if any(wheel_data[field] < 0 for field in non_negative_fields):
@@ -7945,9 +8209,9 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
                 wheel.suspension_offset = wheel_data.get("suspensionOffset", 0.0)
                 wheel.bump_travel = wheel_data.get("bumpTravel", 0.1)
                 wheel.droop_travel = wheel_data.get("droopTravel", 0.1)
-                wheel.suspension_stiffness = wheel_data.get("suspensionStiffness", 80.0)
-                wheel.damping_relaxation = wheel_data.get("dampingRelaxation", 2.6)
-                wheel.damping_compression = wheel_data.get("dampingCompression", 2.0)
+                wheel.suspension_stiffness = wheel_data["suspensionStiffness"]
+                wheel.damping_bump = wheel_data["dampingBump"]
+                wheel.damping_rebound = wheel_data["dampingRebound"]
                 wheel.max_brake_force = wheel_data.get("maxBrakeForce", 1000.0)
                 wheel.grip_factor = wheel_data.get("gripFactor", 1.0)
         ensure_default_presets(settings)
@@ -8415,12 +8679,18 @@ def draw_presets(layout, settings):
         draw_split_prop(axle_box, wheel, "camber")
         draw_split_prop(axle_box, wheel, "caster")
         draw_split_prop(axle_box, wheel, "toe")
-        draw_split_prop(axle_box, wheel, "suspension_offset")
+        offset_row = axle_box.row(align=True)
+        offset_split = offset_row.split(factor=0.4, align=True)
+        offset_split.label(text=wheel.bl_rna.properties["suspension_offset"].name)
+        offset_value = offset_split.row(align=True)
+        offset_value.prop(wheel, "suspension_offset", text="")
+        calculate = offset_value.operator("car_exporter.calculate_suspension_offset", text="", icon="FILE_REFRESH")
+        calculate.axle = group
         draw_split_prop(axle_box, wheel, "bump_travel")
         draw_split_prop(axle_box, wheel, "droop_travel")
-        draw_split_prop(axle_box, wheel, "suspension_stiffness")
-        draw_split_prop(axle_box, wheel, "damping_relaxation")
-        draw_split_prop(axle_box, wheel, "damping_compression")
+        draw_split_prop(axle_box, wheel, "suspension_stiffness_kg")
+        draw_split_prop(axle_box, wheel, "damping_bump_kg")
+        draw_split_prop(axle_box, wheel, "damping_rebound_kg")
         brake_row = axle_box.row(align=True)
         brake_split = brake_row.split(factor=0.4, align=True)
         brake_split.label(text=wheel.bl_rna.properties["max_brake_force_kg"].name)
@@ -8717,6 +8987,7 @@ classes = (
     CAR_EXPORTER_OT_remove_collider,
     CAR_EXPORTER_OT_add_center_of_mass,
     CAR_EXPORTER_OT_remove_center_of_mass,
+    CAR_EXPORTER_OT_calculate_suspension_offset,
     CAR_EXPORTER_OT_add_downforce_point,
     CAR_EXPORTER_OT_remove_downforce_point,
     CAR_EXPORTER_OT_add_light_marker,
