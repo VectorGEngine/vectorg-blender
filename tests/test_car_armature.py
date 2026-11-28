@@ -395,7 +395,7 @@ class ArmatureTests(unittest.TestCase):
             engine_inertia=1, engine_braking=0.2, engine_friction_torque=1, clutch_response=1,
             shift_cooldown=0.1, auto_blip=False, auto_blip_duration=0.1,
             torque_factor=1, turbo_enabled=False, turbo_boost=0, turbo_boost_rpm=4000,
-            turbo_spool_curve=2.0, turbo_spool_time=0.5, turbo_spin_down_time=1.5, abs_max_level=5,
+            turbo_spool_time=1.15, abs_max_level=5,
             esc_max_level=5, traction_control_max_level=5,
             steering_wheel_object=None, steering_wheel_spin_axis="y",
             chase_camera_object=None, cockpit_camera_object=None,

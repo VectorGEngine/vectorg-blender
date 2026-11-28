@@ -4644,7 +4644,7 @@ class CarExporterSettings(PropertyGroup):
         default=True,
     )
     turbo_boost: FloatProperty(
-        name="Turbo Boost",
+        name="Turbo Boost (×)",
         description="Maximum turbo torque multiplier at full spool; 1.0 adds no boost",
         default=1.35,
         min=1.0,
@@ -4652,29 +4652,14 @@ class CarExporterSettings(PropertyGroup):
     )
     turbo_boost_rpm: IntProperty(
         name="Full Boost RPM",
-        description="Engine speed where full throttle gives full boost. Below it the boost target falls with the Spool Curve",
+        description="Engine speed where full throttle gives full boost. Below it the boost is (RPM / Full Boost RPM) squared",
         default=4000,
         min=1,
     )
-    turbo_spool_curve: FloatProperty(
-        name="Spool Curve",
-        description="Exponent of the boost target below Full Boost RPM: (RPM / Full Boost RPM) ^ curve. Higher values give less boost at low RPM",
-        default=2.0,
-        min=0.1,
-        soft_max=5.0,
-    )
     turbo_spool_time: FloatProperty(
         name="Spool Time (s)",
-        description="Time constant of the turbo speed-up. After this time the turbo has 63% of its target speed",
-        default=0.5,
-        min=0.0,
-        soft_max=3.0,
-        unit="TIME",
-    )
-    turbo_spin_down_time: FloatProperty(
-        name="Spin-Down Time (s)",
-        description="Time constant of the turbo slow-down after a lift. A turbo that still spins gives boost again quickly",
-        default=1.5,
+        description="Time from opening the throttle to 90% boost at Full Boost RPM. After a lift the turbo slows down three times slower",
+        default=1.15,
         min=0.0,
         soft_max=5.0,
         unit="TIME",
@@ -5322,9 +5307,7 @@ def clear_configuration_settings(settings):
     settings.turbo_enabled = False
     settings.turbo_boost = 1.0
     settings.turbo_boost_rpm = 4000
-    settings.turbo_spool_curve = 2.0
-    settings.turbo_spool_time = 0.5
-    settings.turbo_spin_down_time = 1.5
+    settings.turbo_spool_time = 1.15
     settings.max_torque = 1.0
     settings.torque_factor = 0.01
     for rpm in (1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000):
@@ -5390,9 +5373,7 @@ def initialize_configuration_settings(settings):
     settings.turbo_enabled = True
     settings.turbo_boost = 1.35
     settings.turbo_boost_rpm = 4000
-    settings.turbo_spool_curve = 2.0
-    settings.turbo_spool_time = 0.5
-    settings.turbo_spin_down_time = 1.5
+    settings.turbo_spool_time = 1.15
     settings.max_torque = 590.0
     settings.torque_factor = 1.0
     for rpm, value in {
@@ -5783,9 +5764,7 @@ def build_manifest(settings, lod_object_names=None):
                 "enabled": settings.turbo_enabled,
                 "boost": settings.turbo_boost,
                 "boostRpm": settings.turbo_boost_rpm,
-                "spoolCurve": settings.turbo_spool_curve,
                 "spoolTime": settings.turbo_spool_time,
-                "spinDownTime": settings.turbo_spin_down_time,
             },
         },
         "body": body,
@@ -7985,9 +7964,7 @@ class CAR_EXPORTER_OT_import_manifest(Operator):
         settings.turbo_enabled = turbo.get("enabled", settings.turbo_enabled)
         settings.turbo_boost = turbo.get("boost", settings.turbo_boost)
         settings.turbo_boost_rpm = int(round(turbo.get("boostRpm", settings.turbo_boost_rpm)))
-        settings.turbo_spool_curve = turbo.get("spoolCurve", settings.turbo_spool_curve)
         settings.turbo_spool_time = turbo.get("spoolTime", settings.turbo_spool_time)
-        settings.turbo_spin_down_time = turbo.get("spinDownTime", settings.turbo_spin_down_time)
         set_object_pointer(settings, "steering_wheel_object", steering_wheel.get("obj", ""))
         settings.steering_wheel_spin_axis = GAME_AXIS_TO_BLENDER.get(
             tuple(steering_wheel.get("spinLocalAxis", [0, 0, -1])),
@@ -8594,9 +8571,7 @@ class CAR_EXPORTER_PT_car_export(Panel):
         for prop in (
             "turbo_boost",
             "turbo_boost_rpm",
-            "turbo_spool_curve",
             "turbo_spool_time",
-            "turbo_spin_down_time",
         ):
             draw_split_prop(turbo_boost, settings, prop)
 
